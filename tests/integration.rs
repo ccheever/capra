@@ -192,6 +192,64 @@ fn rollout_ibx_c11_matches_ibc_vm_bit_exact() {
             "C11 vs .ibc mismatch for ({device_id:?}, {rt_ver:?}, {target_ver:?}, {pct})"
         );
     }
+
+    // Prove ibex-ts v0.14.0 `matchBytes` + `jsonFmt` (including JSON-injection channel input)
+    // matches bit-for-bit between native C11 and ibex-vm `.ibc`!
+    for (channel, expect_tier, expect_known) in [
+        ("production", 1, true),
+        ("staging", 2, true),
+        ("preview", 3, true),
+        ("canary", 4, true),
+        ("prod\",\"evil\":true\n", 0, false),
+    ] {
+        let c11_bytes = kernels::evaluate_channel_policy_json(
+            channel, "device-42", "53.0.0", "53.0.0", 50,
+        )
+        .expect("C11 evaluate_channel_policy_json");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&c11_bytes).expect("valid RFC 8259 JSON from jsonFmt");
+        assert_eq!(parsed["channel"], channel);
+        assert_eq!(parsed["tier"], expect_tier);
+        assert_eq!(parsed["known"], expect_known);
+        assert!(parsed.get("evil").is_none(), "jsonFmt must prevent JSON injection");
+
+        let mut scope = vm.root_scope();
+        let f = scope.vm().get_global("evaluateChannelPolicyJson");
+        let h_f = scope.root(f);
+        let (ch_arr, _) = alloc_uint8_array_from_bytes(scope.vm(), channel.as_bytes()).unwrap();
+        let h_ch = scope.root(ch_arr);
+        let (dev_arr, _) = alloc_uint8_array_from_bytes(scope.vm(), b"device-42").unwrap();
+        let h_dev = scope.root(dev_arr);
+        let (rt_arr, _) = alloc_uint8_array_from_bytes(scope.vm(), b"53.0.0").unwrap();
+        let h_rt = scope.root(rt_arr);
+        let (tgt_arr, _) = alloc_uint8_array_from_bytes(scope.vm(), b"53.0.0").unwrap();
+        let h_tgt = scope.root(tgt_arr);
+        let (out_arr, _) =
+            alloc_uint8_array_from_bytes(scope.vm(), &vec![0u8; 160 + 6 * channel.len()]).unwrap();
+        let h_out = scope.root(out_arr);
+
+        let callee = scope.get(h_f);
+        let args = [
+            scope.get(h_ch),
+            scope.get(h_dev),
+            scope.get(h_rt),
+            scope.get(h_tgt),
+            Value::from_f64(50.0),
+            scope.get(h_out),
+        ];
+        let written_val = scope
+            .vm()
+            .call_value(callee, Value::UNDEFINED, &args)
+            .unwrap_or_else(|exc| panic!("VM threw: {}", scope.vm().format_value(exc)));
+        let written = written_val.as_f64().expect("numeric length") as usize;
+        let out_val = scope.get(h_out);
+        let vm_all = read_uint8_bytes(scope.vm(), out_val).expect("read out buffer");
+        assert_eq!(
+            c11_bytes.as_slice(),
+            &vm_all[..written],
+            "C11 <-> ibex-vm .ibc parity mismatch for v0.14 channel={channel:?}"
+        );
+    }
 }
 
 #[tokio::test]

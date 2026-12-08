@@ -9,13 +9,15 @@ import {
     ensures,
     strEq,
     strHash32,
-    writeBytes,
-    writeI32Dec,
+    jsonFmt,
+    matchBytes,
     type Brand,
     type Ranged,
     type StrSlice,
     type Out,
 } from "@ibex/prelude";
+
+const CHANNELS = ["production", "staging", "preview", "canary"] as const;
 
 const Decision = { Serve: 0, Holdback: 1, Incompatible: 2 } as const;
 type Decision = (typeof Decision)[keyof typeof Decision];
@@ -87,23 +89,50 @@ export function evaluateRolloutJson(
     const bucket: i32 = rolloutBucket(deviceId);
     const pct: i32 = unbrand(rolloutPct);
 
-    let pos: i32 = 0;
-    pos = writeBytes(out, pos, bytes("{\"decision\":\""));
     switch (decision) {
         case Decision.Serve:
-            pos = writeBytes(out, pos, bytes("serve"));
-            break;
+            return jsonFmt(out, 0)`{"decision":${bytes("serve")},"bucket":${bucket},"rolloutPct":${pct}}`;
         case Decision.Holdback:
-            pos = writeBytes(out, pos, bytes("holdback"));
-            break;
+            return jsonFmt(out, 0)`{"decision":${bytes("holdback")},"bucket":${bucket},"rolloutPct":${pct}}`;
         case Decision.Incompatible:
-            pos = writeBytes(out, pos, bytes("incompatible"));
-            break;
+            return jsonFmt(out, 0)`{"decision":${bytes("incompatible")},"bucket":${bucket},"rolloutPct":${pct}}`;
     }
-    pos = writeBytes(out, pos, bytes("\",\"bucket\":"));
-    pos = writeI32Dec(out, pos, bucket);
-    pos = writeBytes(out, pos, bytes(",\"rolloutPct\":"));
-    pos = writeI32Dec(out, pos, pct);
-    pos = writeBytes(out, pos, bytes("}"));
-    return pos;
+}
+
+/**
+ * Classify release channel via compile-time `matchBytes` decision trie and serialize
+ * the policy + rollout decision with injection-proof `jsonFmt` (`LLP 0020.018` v0.14.0).
+ */
+export function evaluateChannelPolicyJson(
+    channel: StrSlice,
+    deviceId: StrSlice,
+    runtimeVersion: StrSlice,
+    targetRuntime: StrSlice,
+    rolloutPct: RolloutPct,
+    out: Out<Uint8Array>,
+): i32 {
+    certify("no-alloc", "bounds-eliminated", "no-trap", "terminates", "bit-exact");
+    requires(out.length >= 160 + 6 * channel.length);
+    ensures((r: i32) => r >= 0 && r <= out.length);
+
+    const chId: i32 = matchBytes(channel, CHANNELS);
+    const tier: i32 = chId >= 0 ? chId + 1 : 0;
+    const known: boolean = chId >= 0;
+    const decision: Decision = evaluateRollout(
+        deviceId,
+        runtimeVersion,
+        targetRuntime,
+        rolloutPct,
+    );
+    const bucket: i32 = rolloutBucket(deviceId);
+    const pct: i32 = unbrand(rolloutPct);
+
+    switch (decision) {
+        case Decision.Serve:
+            return jsonFmt(out, 0)`{"channel":${channel},"tier":${tier},"known":${known},"decision":${bytes("serve")},"bucket":${bucket},"rolloutPct":${pct}}`;
+        case Decision.Holdback:
+            return jsonFmt(out, 0)`{"channel":${channel},"tier":${tier},"known":${known},"decision":${bytes("holdback")},"bucket":${bucket},"rolloutPct":${pct}}`;
+        case Decision.Incompatible:
+            return jsonFmt(out, 0)`{"channel":${channel},"tier":${tier},"known":${known},"decision":${bytes("incompatible")},"bucket":${bucket},"rolloutPct":${pct}}`;
+    }
 }

@@ -86,3 +86,29 @@ pub fn evaluate_rollout_json(
     .map_err(|e| e.to_string())?;
     Ok(buf[..n as usize].to_vec())
 }
+
+/// Classify a release channel via compile-time `matchBytes` and serialize the policy + rollout
+/// decision with injection-proof `jsonFmt` (`ibex-ts` v0.14.0, zero GC, zero `serde_json`).
+pub fn evaluate_channel_policy_json(
+    channel: &str,
+    device_id: &str,
+    runtime_version: &str,
+    target_runtime: &str,
+    rollout_pct: i32,
+) -> Result<Vec<u8>, String> {
+    let pct = RolloutPct::try_new(rollout_pct)
+        .map_err(|e| format!("invalid rolloutPct ({rollout_pct}): {e}"))?;
+    let cap = 160 + 6 * channel.len();
+    let mut buf = vec![0u8; cap];
+    let n = rollout_ffi::evaluate_channel_policy_json(
+        channel.as_bytes(),
+        device_id.as_bytes(),
+        runtime_version.as_bytes(),
+        target_runtime.as_bytes(),
+        pct,
+        &mut buf,
+    )
+    .map_err(|e| e.to_string())?;
+    buf.truncate(n as usize);
+    Ok(buf)
+}
