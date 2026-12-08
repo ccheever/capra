@@ -14,6 +14,8 @@
 
 use crate::db::{ProjectRecord, SqliteDb, UpdateRecord};
 use crate::kernels;
+use crate::vm_telemetry::WorkerTelemetryAtomics;
+pub use crate::vm_telemetry::WorkerTelemetrySnapshot;
 use ibex_seam::serde_bridge::{from_js, to_js};
 use ibex_seam::{get_plain_prop, new_plain_object, set_plain_prop};
 use ibex_value::Value;
@@ -25,7 +27,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +48,13 @@ pub struct VmPoolConfig {
     pub max_heap_bytes: usize,
     pub turn_fuel_budget: u64,
     pub request_timeout: Duration,
+    /// Enable rotating worker drain + off-path major GC (`Vm::clear_weak_refs()`) so major GC
+    /// runs while a worker has zero active requests instead of pausing live traffic.
+    pub rotating_drain_gc: bool,
+    /// Heap occupancy threshold (percent of `max_heap_bytes`) to start draining a worker.
+    pub drain_heap_pct: usize,
+    /// `bound_callbacks` count threshold to start draining a worker before mid-turn compaction.
+    pub drain_cb_threshold: usize,
 }
 
 impl Default for VmPoolConfig {
@@ -59,6 +68,9 @@ impl Default for VmPoolConfig {
             max_heap_bytes: 32 * 1024 * 1024,
             turn_fuel_budget: 50_000_000,
             request_timeout: Duration::from_secs(3),
+            rotating_drain_gc: false,
+            drain_heap_pct: 55,
+            drain_cb_threshold: 16_384,
         }
     }
 }
@@ -189,11 +201,18 @@ struct RolloutEvalJs {
     bucket: i32,
 }
 
+struct WorkerSlot {
+    tx: mpsc::Sender<WorkerMsg>,
+    draining: Arc<AtomicBool>,
+    telemetry: Arc<WorkerTelemetryAtomics>,
+}
+
 #[derive(Clone)]
 pub struct VmPool {
-    workers: Arc<Vec<mpsc::Sender<WorkerMsg>>>,
+    workers: Arc<Vec<WorkerSlot>>,
     next_worker: Arc<AtomicUsize>,
     template_bytes: usize,
+    rotating_drain_gc: bool,
 }
 
 impl VmPool {
@@ -206,6 +225,12 @@ impl VmPool {
         let template_bytes = template.template_bytes_len() + template.old_bytes_len();
         let template = Arc::new(template);
         let worker_count = config.worker_count.max(1);
+        let max_concurrent_drains = if worker_count <= 1 {
+            0
+        } else {
+            (worker_count / 4).max(1)
+        };
+        let draining_count = Arc::new(AtomicUsize::new(0));
         let mut workers = Vec::with_capacity(worker_count);
 
         for idx in 0..worker_count {
@@ -215,6 +240,11 @@ impl VmPool {
             let db_worker = db.clone();
             let rt = tokio_handle.clone();
             let cfg = config.clone();
+            let draining = Arc::new(AtomicBool::new(false));
+            let draining_w = Arc::clone(&draining);
+            let draining_cnt_w = Arc::clone(&draining_count);
+            let telemetry = Arc::new(WorkerTelemetryAtomics::default());
+            let telemetry_w = Arc::clone(&telemetry);
 
             thread::Builder::new()
                 .name(format!("capra-vm-{idx}"))
@@ -228,17 +258,26 @@ impl VmPool {
                         rt,
                         tx_worker,
                         rx,
+                        draining_w,
+                        draining_cnt_w,
+                        max_concurrent_drains,
+                        telemetry_w,
                     )
                 })
                 .map_err(|e| format!("failed to spawn vm worker {idx}: {e}"))?;
 
-            workers.push(tx);
+            workers.push(WorkerSlot {
+                tx,
+                draining,
+                telemetry,
+            });
         }
 
         Ok(Self {
             workers: Arc::new(workers),
             next_worker: Arc::new(AtomicUsize::new(0)),
             template_bytes,
+            rotating_drain_gc: config.rotating_drain_gc,
         })
     }
 
@@ -246,13 +285,38 @@ impl VmPool {
         self.template_bytes
     }
 
+    pub fn rotating_drain_gc(&self) -> bool {
+        self.rotating_drain_gc
+    }
+
+    pub fn telemetry(&self) -> Vec<WorkerTelemetrySnapshot> {
+        self.workers
+            .iter()
+            .enumerate()
+            .map(|(i, w)| w.telemetry.snapshot(i, w.draining.load(Ordering::Relaxed)))
+            .collect()
+    }
+
+    fn pick_worker(&self) -> usize {
+        let n = self.workers.len();
+        let start = self.next_worker.fetch_add(1, Ordering::Relaxed) % n;
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if !self.workers[idx].draining.load(Ordering::Acquire) {
+                return idx;
+            }
+        }
+        start
+    }
+
     pub async fn project_summary(
         &self,
         req: ProjectSummaryRequest,
     ) -> Result<Executed<ProjectSummaryResponse>, VmPoolError> {
-        let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let idx = self.pick_worker();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.workers[idx]
+            .tx
             .send(WorkerMsg::NewJob(Job::ProjectSummary {
                 req,
                 reply: reply_tx,
@@ -268,9 +332,10 @@ impl VmPool {
         &self,
         req: GraphqlRawRequest,
     ) -> Result<Executed<String>, VmPoolError> {
-        let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
+        let idx = self.pick_worker();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.workers[idx]
+            .tx
             .send(WorkerMsg::NewJob(Job::GraphqlRaw {
                 req,
                 reply: reply_tx,
@@ -360,6 +425,7 @@ impl WarmVmState {
     ) -> Result<Self, String> {
         let mut vm = Vm::new(VmConfig {
             max_heap_bytes: config.max_heap_bytes,
+            callback_gc_threshold: config.drain_cb_threshold.saturating_mul(2).max(16_384),
             lockdown: false,
             ..Default::default()
         })
@@ -515,6 +581,20 @@ impl WarmVmState {
     }
 }
 
+fn try_acquire_drain_permit(counter: &AtomicUsize, limit: usize) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur < limit {
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 fn worker_loop(
     template: Arc<RealmTemplate>,
@@ -525,6 +605,10 @@ fn worker_loop(
     tokio_handle: tokio::runtime::Handle,
     msg_tx: mpsc::Sender<WorkerMsg>,
     msg_rx: mpsc::Receiver<WorkerMsg>,
+    draining_flag: Arc<AtomicBool>,
+    draining_count: Arc<AtomicUsize>,
+    max_concurrent_drains: usize,
+    telemetry: Arc<WorkerTelemetryAtomics>,
 ) {
     let mut state = WarmVmState::init(
         &template,
@@ -535,9 +619,12 @@ fn worker_loop(
         &msg_tx,
     )
     .expect("worker WarmVmState::init");
+    telemetry.update_from_vm(&state.vm);
 
     let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
     let mut next_req_id: u64 = 1;
+    let mut is_draining = false;
+    let drain_heap_bytes = (config.max_heap_bytes * config.drain_heap_pct.clamp(10, 90)) / 100;
 
     loop {
         let first_msg = if active.is_empty() {
@@ -657,6 +744,7 @@ fn worker_loop(
 
         // Sub-millisecond `RealmTemplate` fault recovery if heap poisoned or turn failed fatally.
         if needs_recovery {
+            telemetry.recoveries.fetch_add(1, Ordering::Relaxed);
             if let Some(msg) = fault_msg {
                 eprintln!(
                     "[capra] vm worker recovery ({msg}; poisoned={}, charged={}, cb={}, active={})",
@@ -676,7 +764,51 @@ fn worker_loop(
                 &tokio_handle,
                 &msg_tx,
             );
+            if is_draining {
+                draining_flag.store(false, Ordering::Release);
+                draining_count.fetch_sub(1, Ordering::AcqRel);
+                is_draining = false;
+            }
+        } else if config.rotating_drain_gc {
+            let over_threshold = state.vm.heap.charged_bytes() >= drain_heap_bytes
+                || state.vm.roots.bound_callbacks.len() >= config.drain_cb_threshold;
+
+            if !is_draining
+                && over_threshold
+                && max_concurrent_drains > 0
+                && try_acquire_drain_permit(&draining_count, max_concurrent_drains)
+            {
+                draining_flag.store(true, Ordering::Release);
+                is_draining = true;
+            }
+
+            if active.is_empty() && (is_draining || (max_concurrent_drains == 0 && over_threshold))
+            {
+                let gc_t0 = Instant::now();
+                let _ = state.vm.collect_major();
+                telemetry.record_drain_gc(gc_t0.elapsed().as_micros() as u64);
+                if is_draining {
+                    draining_flag.store(false, Ordering::Release);
+                    draining_count.fetch_sub(1, Ordering::AcqRel);
+                    is_draining = false;
+                }
+            }
+        } else if active.is_empty()
+            && (state.vm.heap.charged_bytes() >= drain_heap_bytes
+                || state.vm.roots.bound_callbacks.len() >= config.drain_cb_threshold)
+        {
+            // Free idle-gap cleanup: worker is already quiescent with 0 active requests.
+            let gc_t0 = Instant::now();
+            let _ = state.vm.collect_major();
+            telemetry.record_drain_gc(gc_t0.elapsed().as_micros() as u64);
         }
+
+        telemetry.update_from_vm(&state.vm);
+    }
+
+    if is_draining {
+        draining_flag.store(false, Ordering::Release);
+        draining_count.fetch_sub(1, Ordering::AcqRel);
     }
 }
 

@@ -694,3 +694,77 @@ async fn graphql_multiplexes_slow_io_on_single_vm_worker() {
         );
     }
 }
+
+#[tokio::test]
+async fn graphql_rotating_drain_gc_collects_off_request_path() {
+    let gc_stress = std::env::var_os("IBEX_GC_STRESS").is_some();
+    let state = AppState::new(
+        VmPoolConfig {
+            worker_count: 4,
+            rotating_drain_gc: true,
+            drain_cb_threshold: 400,
+            request_timeout: if gc_stress {
+                std::time::Duration::from_secs(30)
+            } else {
+                std::time::Duration::from_secs(3)
+            },
+            ..Default::default()
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .expect("AppState");
+    let app = build_router(state);
+
+    let query = r#"
+      query {
+        projectsBySlugs(slugs: ["expo-go", "exact3-shop"]) {
+          slug
+          updates { id channel }
+        }
+      }
+    "#;
+
+    // Issue enough requests across 4 workers to trigger multiple off-path rotating-drain GCs.
+    for _ in 0..8 {
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let app = app.clone();
+            handles.push(tokio::spawn(async move {
+                let (status, _, json) = post_graphql(&app, None, json!({ "query": query })).await;
+                assert_eq!(status, StatusCode::OK);
+                assert!(json.get("errors").is_none(), "{json}");
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+    }
+
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/_debug/vm")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let stats: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(stats["rotatingDrainGc"], true);
+    assert_eq!(stats["workerCount"], 4);
+    assert!(
+        stats["totalDrainGc"].as_u64().unwrap() >= 1,
+        "expected rotating-drain GC to trigger off the request path: {stats}"
+    );
+    if !gc_stress {
+        let drain = stats["totalDrainGc"].as_u64().unwrap();
+        let in_flight = stats["totalInFlightMajorGc"].as_u64().unwrap();
+        assert!(
+            drain > in_flight,
+            "expected rotating drain GC to handle majority of major GCs off-path (drain={drain}, in_flight={in_flight}): {stats}"
+        );
+    }
+}

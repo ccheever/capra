@@ -6,6 +6,7 @@
 pub mod db;
 pub mod kernels;
 pub mod vm_pool;
+pub mod vm_telemetry;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -41,6 +42,7 @@ impl AppState {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        .route("/_debug/vm", get(debug_vm_telemetry))
         .route("/v1/rollout/evaluate", post(post_rollout_evaluate))
         .route("/v1/projects/{slug}/summary", get(get_project_summary))
         .route("/graphql", post(post_graphql))
@@ -53,6 +55,30 @@ async fn healthz() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "application/json")],
         r#"{"ok":true,"engine":"capra"}"#,
     )
+}
+
+async fn debug_vm_telemetry(State(state): State<AppState>) -> impl IntoResponse {
+    let workers = state.vm_pool.telemetry();
+    let total_minor_gc: u64 = workers.iter().map(|w| w.minor_gc_count).sum();
+    let total_major_gc: u64 = workers.iter().map(|w| w.major_gc_count).sum();
+    let total_drain_gc: u64 = workers.iter().map(|w| w.drain_gc_count).sum();
+    let total_in_flight_major_gc: u64 = workers.iter().map(|w| w.in_flight_major_gc_count).sum();
+    let max_drain_gc_us: u64 = workers.iter().map(|w| w.drain_gc_max_us).max().unwrap_or(0);
+    let max_major_gc_us: u64 = workers.iter().map(|w| w.major_gc_max_us).max().unwrap_or(0);
+    Json(serde_json::json!({
+        "rotatingDrainGc": state.vm_pool.rotating_drain_gc(),
+        "templateBytes": state.vm_pool.template_bytes(),
+        "workerCount": workers.len(),
+        "totalMinorGc": total_minor_gc,
+        "totalMajorGc": total_major_gc,
+        "totalDrainGc": total_drain_gc,
+        "totalInFlightMajorGc": total_in_flight_major_gc,
+        "maxDrainGcUs": max_drain_gc_us,
+        "maxMajorGcUs": max_major_gc_us,
+        "sqliteSelects": state.db.select_count(),
+        "cacheHits": state.db.cache_hits(),
+        "workers": workers,
+    }))
 }
 
 #[derive(Deserialize)]

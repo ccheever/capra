@@ -38,15 +38,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         pool_cfg.worker_count = w;
     }
+    if let Ok(v) = std::env::var("CAPRA_DRAIN_GC") {
+        pool_cfg.rotating_drain_gc = matches!(v.trim(), "1" | "true" | "yes");
+    }
 
     let worker_count = pool_cfg.worker_count;
+    let drain_gc = pool_cfg.rotating_drain_gc;
     let state = AppState::with_db(db, pool_cfg, tokio::runtime::Handle::current())?;
     let template_kib = state.vm_pool.template_bytes() / 1024;
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!(
-        "capra listening on http://{addr} (workers: {worker_count}, RealmTemplate: {template_kib} KiB)"
+        "capra listening on http://{addr} (workers: {worker_count}, drain_gc: {drain_gc}, RealmTemplate: {template_kib} KiB)"
     );
     println!("  GET  /healthz");
     println!("  POST /v1/rollout/evaluate             (direct .ibx.ts C11 kernel, zero VM)");
