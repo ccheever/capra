@@ -6,26 +6,84 @@
 **Role:** Root
 **Author:** Charlie Cheever
 **Date:** 2026-12-07
+**Related:** LLP 0001
 
 ## Summary
 
-**capra** is a Rust (`axum` + `tokio`) backend API and GraphQL server architecture built on [`expo/ibex3`](https://github.com/expo/ibex3), designed to serve Expo-scale backends (millions of users, moderate QPS, heavily I/O-bound product APIs) as a single compact native binary `[confirmed: Charlie Cheever, 2026-12-07]`.
+**capra** (named for *Capra*, the genus of the ibex) is a single-binary Rust (`axum` + `tokio`) backend API and GraphQL server architecture built on [`expo/ibex3`](https://github.com/expo/ibex3). It is designed for Expo-scale backends — serving millions of users and customers at moderate QPS on heavily I/O-bound product APIs with first-party code — where single-binary operational simplicity, predictable latency, strong boundary safety, and fast TypeScript product iteration all matter at once `[confirmed: Charlie Cheever, 2026-12-07]`.
 
-Rather than forcing one execution model across every layer, capra splits the server into three explicit tiers `[observed: Cargo.toml, build.rs, src/lib.rs]`:
+Rather than forcing one execution model across the whole server, capra deliberately splits responsibilities across **three tiers** inside one Rust binary `[observed: Cargo.toml, build.rs, src/lib.rs]`:
 
-1. **Rust server kernel (`src/main.rs`, `src/lib.rs`, `src/store.rs`):** Owns `main()`, Tokio concurrency, HTTP/TLS sockets, connection pools, routing, rate limiting, and graceful shutdown `[observed: src/lib.rs, src/main.rs]`.
-2. **Certified `.ibx.ts` native C11 kernels (`kernels/*.ibx.ts` → `src/kernels.rs`):** Pure, zero-GC, zero-allocation compute, policy, and stateless JSON buffer formatting kernels compiled ahead-of-time via `ibex-ts` into strict ISO C11 (`-std=c11 -pedantic-errors -O3 -ffp-contract=off -fno-fast-math`) and called directly from Rust via generated zero-`unsafe` FFI wrappers (`emit_rs`) `[observed: build.rs, kernels/rollout.ibx.ts, src/kernels.rs]`. The same source emits bit-exact `.ibc` / `.mjs` for clients and parity tests `[observed: tests/integration.rs]`.
-3. **Tokio-bridged `ibex-vm` async TypeScript worker pool (`handlers/*.ts` → `src/vm_pool.rs`):** Everyday `async`/`await` business logic and request orchestration compiled ahead-of-time to `.ibc`. Dedicated OS worker threads reset in-place from a locked-down `RealmTemplate`, execute `Promise.all` fan-out over `HostPromise`-backed Tokio tasks, invoke certified `.ibx.ts` kernels and `ibex-web-core` Web APIs, enforce hard heap/fuel/deadline bounds, and revoke all per-request `CapTable` handles on return `[observed: src/vm_pool.rs, handlers/api.ts]`.
+```text
+HTTP / GraphQL / REST
+  │
+  ▼
+Tier 1 — Rust Server Kernel (Tokio + Axum: src/main.rs, src/lib.rs, src/store.rs)
+  │  Owns sockets, TLS, HTTP/2, routing, auth, connection pools (Postgres/Redis/S3),
+  │  GraphQL parsing/DataLoader batching, observability, and VM worker lifecycle.
+  │
+  ├──► Tier 2 — Certified .ibx.ts Native C11 Kernels (kernels/*.ibx.ts -> src/kernels.rs)
+  │    Pure, zero-GC, zero-alloc synchronous kernels compiled via `ibex-ts` to strict
+  │    ISO C11 (`-O3 -ffp-contract=off`), called directly from Rust via zero-`unsafe`
+  │    generated FFI (`emit_rs`) — and bit-identically reusable on clients (`--target js`).
+  │
+  └──► Tier 3 — Tokio-Bridged ibex-vm Async TypeScript Pool (handlers/*.ts -> src/vm_pool.rs)
+       Everyday `async`/`await` business logic and request orchestration compiled ahead of
+       time to `.ibc`. Pooled OS threads reset in-place from a locked-down `RealmTemplate`,
+       multiplex `Promise.all` fan-out over `HostPromise`-backed Tokio tasks, invoke Tier 2
+       `.ibx.ts` kernels and `ibex-web-core` Web APIs, and revoke per-request capabilities.
+```
+
+## Why capra Exists
+
+Backend teams running Expo-scale APIs usually pick between two awkward extremes:
+
+- **Node / Bun / TypeScript everywhere:** Fast product iteration and broad TypeScript familiarity, but large runtimes (~88–117 MiB binaries, multi-hundred-MiB to multi-GiB pod RSS), V8/JSC GC tail-latency spikes, ambient process authority (any library can touch env/fs/network), and no built-in deterministic replay or per-request memory/CPU containment.
+- **Pure Rust everywhere:** Tiny binaries, rock-solid concurrency, and predictable p99 latency, but slower edit-compile-link cycles for everyday product logic, harder sharing of validation/policy code with TypeScript web/mobile clients, and higher friction for product engineers and coding agents iterating rapidly on resolvers and endpoints.
+
+**capra's bet** is that `expo/ibex3` (specifically `ibex-vm` + `ibex-seam` + `ibex-web-core` + `crates/ibex-ts` v0.11) lets one server keep the best halves of both worlds:
+
+- **Rust owns the hard server infrastructure** (async I/O, connection pools, TLS, HTTP/2, GraphQL transport/batching, observability).
+- **`.ibx.ts` owns pure, hot, safety-critical domain logic** (rollout/manifest matching, authz/RBAC math, billing/quotas, query-cost validation, `IBSL v1` slab transforms, stateless buffer serialization) — running at near-Rust `-O3` speed with compile-time Tier-1 proofs (`no-alloc`, `bounds-eliminated`, `no-trap`, nominal `Brand<Ranged<...>>`) and 100% bit-exact client/server parity.
+- **Regular `.ts` on `ibex-vm` owns everyday async orchestration** (multi-step resolvers, `Promise.all` data fetching, response shaping, Web-standard `fetch` integrations) with microsecond `RealmTemplate` isolation, hard heap/fuel/deadline limits, explicit `CapTable` scoping, and a clear path to instant `.ibc` dev hot-reload and deterministic production request replay.
+
+The architectural rationale and evaluated alternatives are recorded in [LLP 0001](./0001-rust-ibex3-server-architecture.research.md).
+
+## Goals (Priority Order)
+
+When tradeoffs collide, capra prioritizes:
+
+1. **Predictable, low-overhead request handling.** Keep runtime overhead (excluding external DB/network I/O) under `≤ 1 ms p99` for `ibex-vm` routes and `< 100 µs p99` for direct `.ibx.ts` C11 routes (`rules/RULES.md`).
+2. **Operational simplicity (single tiny binary).** Ship one self-contained native binary with zero Node/V8 runtime installation and **0 bytes** of Oxc / `ibex-compile` / `ibex-ts` linked in production.
+3. **Clear, enforceable boundaries.** Capability-scoped per-request host powers (`CapTable`, zero ambient globals), bounded memory/fuel/deadlines per request, and compile-time certification on every `.ibx.ts` kernel.
+4. **Fast edit-to-verified loop.** Keep incremental Rust/TS rebuilds, unit/integration tests, `IBEX_GC_STRESS=1`, `clippy`, `caps`, and `ref-check` comfortably inside `rules/RULES.md`'s 60-second blocking gate.
+5. **Stack unity with Exact3 & Expo clients.** Share Web-standard primitives (`ibex-web-core`), zero-copy `IBSL v1` `TypedSlab` / `SharedBytes` (`ibex-seam`), and bit-exact `.ibx.ts` kernels between server and client.
 
 ## Architectural Invariants
 
-- **Rust owns the runtime; compilers never ship in the server binary.** `ibex-ts` and `ibex-compile` (Oxc) live strictly in `[build-dependencies]` pinned to the exact same `expo/ibex3` commit as runtime `[dependencies]` (`ibex-vm`, `ibex-value`, `ibex-seam`, `ibex-web-core`) `[observed: Cargo.toml]`.
-- **Zero ambient authority inside `ibex-vm`.** Handlers receive host powers exclusively through per-request `CapTable` handles passed on `ctx`, revoked unconditionally when each request completes `[observed: src/vm_pool.rs]`.
-- **Certified `.ibx.ts` parity.** Every `.ibx.ts` kernel must pass strict `ibex-ts` certification (`no-alloc`, `bounds-eliminated`, `no-trap`) at build time and preserve bit-exact output parity between C11 and `.ibc` `[observed: build.rs, tests/integration.rs]`.
-- **GC rooting discipline.** Host code touching `ibex-vm` never holds raw `Value` or `HeapPtr32` across allocating calls; multi-step host interactions run inside `vm.root_scope()` and are verified under `IBEX_GC_STRESS=1` `[observed: src/vm_pool.rs]`.
+1. **Build-time compilers never enter runtime binaries.** `ibex-ts` and `ibex-compile` live exclusively in `[build-dependencies]` (or future dev-only crates), pinned to the exact same `expo/ibex3` git revision as runtime `[dependencies]` (`ibex-vm`, `ibex-value`, `ibex-seam`, `ibex-web-core`) `[observed: Cargo.toml]`.
+2. **Zero ambient authority inside `ibex-vm`.** Realms lock down intrinsics (`vm.lockdown_intrinsics()`) before capturing the process-wide `RealmTemplate`; every host power (`dbGetProject`, `dbListUpdates`, `evaluateRollout`) is minted per request on `ctx` and unconditionally revoked via `vm.revoke_cap(slot)` before returning `[observed: src/vm_pool.rs]`.
+3. **Strict `.ibx.ts` certification and C11 ↔ `.ibc` parity.** Every `.ibx.ts` kernel must pass `ibex_ts::check_and_certify_path(..., true)` at build time, compile cleanly under `-std=c11 -pedantic-errors -O3 -ffp-contract=off -fno-fast-math`, and pass bit-exact differential parity against `.ibc` execution `[observed: build.rs, tests/integration.rs]`.
+4. **Moving-GC rooting discipline.** Rust host code never holds raw `ibex_value::Value` or `HeapPtr32` across allocating VM calls; multi-step VM interactions execute inside `vm.root_scope()` and are verified under `IBEX_GC_STRESS=1` `[observed: src/vm_pool.rs]`.
+5. **No `node:*` compatibility layer.** Core drivers live in Rust behind typed capabilities; external APIs use Web standards (`ibex-web-core`), per [rules/NOT-DOING.md](../rules/NOT-DOING.md).
 
-## Current Baseline (2026-12-07)
+## Current Implementation & Baseline (2026-12-07)
 
-- **Stripped release binary (`target/release/capra`):** `3.7 MiB` on macOS arm64 `[observed: cargo build --release]`.
-- **Warm `RealmTemplate` in-place reset:** `12 µs` (cold first reset `65 µs`) `[observed: x-capra-vm-reset-us on release binary]`.
-- **Verification:** `5/5` integration and bit-exact C11 ↔ `.ibc` parity tests passing under both default and `IBEX_GC_STRESS=1` runs, `cargo clippy --all-targets -- -D warnings` clean `[observed: tests/integration.rs]`.
+The initial vertical slice in `src/`, `kernels/`, `handlers/`, and `tests/integration.rs` proves all three tiers end-to-end `[observed: commit 05fd238, da0d763]`:
+
+- **Routes (`src/lib.rs`):**
+  - `GET /healthz` — pure Rust Axum fast path.
+  - `POST /v1/rollout/evaluate` — direct Rust → `kernels/rollout.ibx.ts` C11 kernel (`RolloutPct = Brand<Ranged<0, 100>>`, `as const` `Decision`, `strHash32`/`strEq`/`umod`, stateless `writeBytes`/`writeI32Dec` JSON buffer write; zero JS VM, zero `serde_json` output).
+  - `GET /v1/projects/{slug}/summary` — Tokio → `VmPool` (`src/vm_pool.rs`) → `handlers/api.ts` (`.ibc`) executing `Promise.all([ctx.dbGetProject(...), ctx.dbListUpdates(...)])` over Tokio-backed `HostPromise`s, invoking the certified `.ibx.ts` rollout kernel via `ctx.evaluateRollout`, and building canonical manifest links with `ibex-web-core` `URL`.
+- **Measured numbers (macOS arm64, `cargo build --release`):**
+  - Stripped single-binary size (`target/release/capra`): **`3.7 MiB`**.
+  - Warm `RealmTemplate` in-place reset: **`12 µs`** (cold first reset `65 µs`), **`12` fuel units** for `handleProjectSummary`.
+  - Verification: **`5/5`** integration tests passing under both default and `IBEX_GC_STRESS=1` runs (including `10/10` bit-exact C11 ↔ `.ibc` parity and a 48-request concurrent burst across 4 workers), `cargo clippy --all-targets -- -D warnings`, `node scripts/caps.mjs` (7/7 categories), `node scripts/caps.test.mjs` (19/19), `node scripts/issue.mjs check`, and `./ref-check` (0 errors) all green.
+
+## Open Questions (Next Planning Forks)
+
+1. **Async I/O concurrency scaling in `VmPool`:** When concurrent slow-I/O requests exceed the pinned worker count, evolve `src/vm_pool.rs` from per-request `Vm` leasing to multiplexed async isolates (or adaptive pools) — see [LLP 0001](./0001-rust-ibex3-server-architecture.research.md#finding-5-concurrency-under-slow-io-is-the-primary-vm-pool-scaling-constraint).
+2. **GraphQL execution & DataLoader boundary:** Where GraphQL parsing, validation, field planning, and batched loading live in Rust vs. `.ts` resolvers.
+3. **Zero-JSON database seam:** Projecting Postgres (`sqlx`) row batches straight into `IBSL v1` `TypedSlab`s for zero-copy scanning in `.ibx.ts` and pre-shaped reads in `ibex-vm`.
+4. **Dev-mode `.ibc` hot-reload:** Watching `handlers/*.ts` in dev to recompile `.ibc` and swap `RealmTemplate` live in milliseconds without recompiling Rust, while keeping production binaries free of `ibex-compile`.
+5. **Deterministic production replay:** Recording host capability completions into a bounded delivery journal so production API failures can be replayed offline deterministically in milliseconds.
