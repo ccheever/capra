@@ -1,0 +1,30 @@
+{
+  "lockfileVersion": 2,
+  "configVersion": 1,
+  "workspaces": {
+    "": {
+      "name": "capra-handlers",
+      "dependencies": {
+        "@expo/entity": "^0.72.0",
+        "graphql": "^16.10.0",
+      },
+    },
+  },
+  "packages": {
+    "@expo/entity": ["@expo/entity@0.72.0", "", { "dependencies": { "@expo/nullthrows": "^2.1.0", "@expo/results": "^1.0.0", "dataloader": "^2.2.3", "invariant": "^2.2.4" } }, "sha512-jpOhxh49cJRHn/RM7q2VV9UcvXSCRBBP1gXEVKNyneQI0QulBHkAoCfwYHv0M85wrwFAvRoYNzEprnSh2zbHyg=="],
+
+    "@expo/nullthrows": ["@expo/nullthrows@2.1.0", "", {}, "sha512-UWnxtlxf4MrdIugMNWGPGvcBGMMu6ONilTVUVcB/LkSNFnPsqhB9Y+eoyLahWsBf2/TPPrqINoJXLTr2zdTsXQ=="],
+
+    "@expo/results": ["@expo/results@1.0.0", "", {}, "sha512-qECzzXX5oJot3m2Gu9pfRDz50USdBieQVwYAzeAtQRUTD3PVeTK1tlRUoDcrK8PSruDLuVYdKkLebX4w/o55VA=="],
+
+    "dataloader": ["dataloader@2.2.3", "", {}, "sha512-y2krtASINtPFS1rSDjacrFgn1dcUuoREVabwlOGOe4SdxenREqwjwjElAdwvbGM7kgZz9a3KVicWR7vcz8rnzA=="],
+
+    "graphql": ["graphql@16.15.0", "", {}, "sha512-32kz9FecohDiC/tgcViwnRXM7HFBVTPiW7pHO+DikKOI5KjhU/jNULOReXsrFqt2WAYbE9xFXsTffJw6iTO8qw=="],
+
+    "invariant": ["invariant@2.2.4", "", { "dependencies": { "loose-envify": "^1.0.0" } }, "sha512-phJfQVBuaJM5raOpJjSfkiD6BpbCE4Ns//LaXl6wGYtUBY83nWS6Rf9tXm2e8VaK60JEjYldbPif/A2B1C2gNA=="],
+
+    "js-tokens": ["js-tokens@4.0.0", "", {}, "sha512-RdJUflcE3cUzKiMqQgsCu06FPu9UdIJO0beYbPhHN4k6apgJtifcoCtT9bcxOpYBtpD2kCM6Sbzg4CausW/PKQ=="],
+
+    "loose-envify": ["loose-envify@1.4.0", "", { "dependencies": { "js-tokens": "^3.0.0 || ^4.0.0" }, "bin": { "loose-envify": "cli.js" } }, "sha512-lyuxPGr/Wfhrlem2CL/UcnUc1zcqKAImBDzukY7Y5F/yQiNdko6+fRLevlw1HgMySw7f611UIY408EtxRSoK3Q=="],
+  }
+}

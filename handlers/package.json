@@ -1,0 +1,9 @@
+{
+  "name": "capra-handlers",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@expo/entity": "^0.72.0",
+    "graphql": "^16.10.0"
+  }
+}

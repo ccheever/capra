@@ -1,32 +1,41 @@
-//! Capra: Rust (`axum` + `tokio`) API server embedding:
+//! Capra: Rust (`axum` + `tokio` + `rusqlite`) API & GraphQL server embedding:
 //! 1. Certified `.ibx.ts` native C11 kernels (`src/kernels.rs`, zero JS VM, zero GC), and
 //! 2. A Tokio-bridged `ibex-vm` worker pool (`src/vm_pool.rs`) running async TypeScript
-//!    handlers compiled ahead-of-time to `.ibc`.
+//!    REST and `graphql-js` + `@expo/entity` handlers compiled ahead-of-time to `.ibc`.
 
+pub mod db;
 pub mod kernels;
-pub mod store;
 pub mod vm_pool;
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use db::SqliteDb;
 use serde::Deserialize;
-use store::Store;
-use vm_pool::{ProjectSummaryRequest, VmPool, VmPoolConfig, VmPoolError};
+use serde_json::{Map as JsonMap, Value as JsonValue};
+use vm_pool::{GraphqlRequestPayload, ProjectSummaryRequest, VmPool, VmPoolConfig, VmPoolError};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub store: Store,
+    pub db: SqliteDb,
     pub vm_pool: VmPool,
 }
 
 impl AppState {
     pub fn new(config: VmPoolConfig, tokio_handle: tokio::runtime::Handle) -> Result<Self, String> {
-        let store = Store::seeded();
-        let vm_pool = VmPool::start(config, store.clone(), tokio_handle)?;
-        Ok(Self { store, vm_pool })
+        let db = SqliteDb::in_memory_seeded()?;
+        Self::with_db(db, config, tokio_handle)
+    }
+
+    pub fn with_db(
+        db: SqliteDb,
+        config: VmPoolConfig,
+        tokio_handle: tokio::runtime::Handle,
+    ) -> Result<Self, String> {
+        let vm_pool = VmPool::start(config, db.clone(), tokio_handle)?;
+        Ok(Self { db, vm_pool })
     }
 }
 
@@ -35,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/healthz", get(healthz))
         .route("/v1/rollout/evaluate", post(post_rollout_evaluate))
         .route("/v1/projects/{slug}/summary", get(get_project_summary))
+        .route("/graphql", post(post_graphql))
         .with_state(state)
 }
 
@@ -55,9 +65,7 @@ struct RolloutEvaluateBody {
     rollout_pct: i32,
 }
 
-/// Zero-VM, zero-GC hot path: Rust deserializes the small request and calls straight into
-/// the certified `kernels/rollout.ibx.ts` C11 kernel, which writes JSON directly into a
-/// stack buffer without touching `serde_json` or `ibex-vm`.
+/// Zero-VM, zero-GC hot path calling straight into `kernels/rollout.ibx.ts` C11.
 async fn post_rollout_evaluate(Json(body): Json<RolloutEvaluateBody>) -> Response {
     match kernels::evaluate_rollout_json(
         &body.device_id,
@@ -92,10 +100,7 @@ struct SummaryQuery {
     runtime_version: Option<String>,
 }
 
-/// Async TypeScript handler path: dispatches to the pooled `ibex-vm` worker, which resets
-/// from a locked-down `RealmTemplate`, executes `handlers/api.ts` (`.ibc`) with concurrent
-/// `Promise.all` `HostPromise` calls into Tokio + the `.ibx.ts` rollout kernel, and revokes
-/// all per-request capabilities before returning.
+/// Async TypeScript REST handler backed by SQLite + `.ibx.ts` rollout kernel.
 async fn get_project_summary(
     State(state): State<AppState>,
     Path(slug): Path<String>,
@@ -116,26 +121,81 @@ async fn get_project_summary(
                 StatusCode::NOT_FOUND
             };
             let mut resp = (status, Json(exec.response)).into_response();
-            let headers = resp.headers_mut();
-            headers.insert("x-capra-tier", HeaderValue::from_static("ibex-vm-async"));
-            if let Ok(v) = HeaderValue::from_str(&exec.metrics.reset_us.to_string()) {
-                headers.insert("x-capra-vm-reset-us", v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&exec.metrics.fuel_spent.to_string()) {
-                headers.insert("x-capra-vm-fuel", v);
-            }
+            attach_vm_headers(resp.headers_mut(), "ibex-vm-async", &exec.metrics);
             resp
         }
-        Err(err) => {
-            let status = match err {
-                VmPoolError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
-                VmPoolError::Timeout => StatusCode::GATEWAY_TIMEOUT,
-                VmPoolError::OutOfFuel => StatusCode::TOO_MANY_REQUESTS,
-                VmPoolError::JsException(_) | VmPoolError::Internal(_) => {
-                    StatusCode::INTERNAL_SERVER_ERROR
-                }
-            };
-            (status, Json(serde_json::json!({ "error": err.to_string() }))).into_response()
-        }
+        Err(err) => vm_error_response(err),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GraphqlHttpBody {
+    query: String,
+    operation_name: Option<String>,
+    variables: Option<JsonMap<String, JsonValue>>,
+}
+
+/// Real `graphql-js` + `@expo/entity` (privacy policies + DataLoader batching + read-through
+/// cache) running inside `ibex-vm`, backed by Rust SQLite (`rusqlite`) + `.ibx.ts` C11 kernels.
+///
+/// Pass `x-capra-user-id: <uuid>` to execute as an authenticated `UserViewerContext`;
+/// omit it to execute as `AnonymousViewerContext`.
+async fn post_graphql(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<GraphqlHttpBody>,
+) -> Response {
+    let viewer_user_id = headers
+        .get("x-capra-user-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let req = GraphqlRequestPayload {
+        query: body.query,
+        operation_name: body.operation_name,
+        variables: body.variables,
+        viewer_user_id,
+        base_url: "https://u.expo.dev".into(),
+    };
+
+    match state.vm_pool.graphql(req).await {
+        Ok(exec) => {
+            let mut resp = (StatusCode::OK, Json(exec.response)).into_response();
+            attach_vm_headers(resp.headers_mut(), "ibex-vm-graphql-entity", &exec.metrics);
+            resp
+        }
+        Err(err) => vm_error_response(err),
+    }
+}
+
+fn attach_vm_headers(
+    headers: &mut HeaderMap,
+    tier: &'static str,
+    metrics: &vm_pool::ExecutionMetrics,
+) {
+    headers.insert("x-capra-tier", HeaderValue::from_static(tier));
+    if let Ok(v) = HeaderValue::from_str(&metrics.reset_us.to_string()) {
+        headers.insert("x-capra-vm-reset-us", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&metrics.fuel_spent.to_string()) {
+        headers.insert("x-capra-vm-fuel", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&metrics.template_bytes.to_string()) {
+        headers.insert("x-capra-template-bytes", v);
+    }
+}
+
+fn vm_error_response(err: VmPoolError) -> Response {
+    let status = match err {
+        VmPoolError::Overloaded => StatusCode::SERVICE_UNAVAILABLE,
+        VmPoolError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        VmPoolError::OutOfFuel => StatusCode::TOO_MANY_REQUESTS,
+        VmPoolError::JsException(_) | VmPoolError::Internal(_) => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    (status, Json(serde_json::json!({ "error": err.to_string() }))).into_response()
 }

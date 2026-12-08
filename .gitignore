@@ -1,3 +1,4 @@
 /target/
 .DS_Store
 .llp/adopt-run.md
+node_modules/

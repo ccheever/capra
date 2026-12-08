@@ -69,16 +69,18 @@ When tradeoffs collide, capra prioritizes:
 
 ## Current Implementation & Baseline (2026-12-07)
 
-The initial vertical slice in `src/`, `kernels/`, `handlers/`, and `tests/integration.rs` proves all three tiers end-to-end `[observed: commit 05fd238, da0d763]`:
+The vertical slice in `src/`, `kernels/`, `handlers/`, and `tests/integration.rs` proves all three tiers end-to-end against a real SQLite database (`rusqlite` bundled), real `graphql-js`, and real `@expo/entity` `[observed: Cargo.toml, src/db.rs, src/vm_pool.rs, handlers/graphql_schema.ts, tests/integration.rs]`:
 
 - **Routes (`src/lib.rs`):**
   - `GET /healthz` — pure Rust Axum fast path.
   - `POST /v1/rollout/evaluate` — direct Rust → `kernels/rollout.ibx.ts` C11 kernel (`RolloutPct = Brand<Ranged<0, 100>>`, `as const` `Decision`, `strHash32`/`strEq`/`umod`, stateless `writeBytes`/`writeI32Dec` JSON buffer write; zero JS VM, zero `serde_json` output).
-  - `GET /v1/projects/{slug}/summary` — Tokio → `VmPool` (`src/vm_pool.rs`) → `handlers/api.ts` (`.ibc`) executing `Promise.all([ctx.dbGetProject(...), ctx.dbListUpdates(...)])` over Tokio-backed `HostPromise`s, invoking the certified `.ibx.ts` rollout kernel via `ctx.evaluateRollout`, and building canonical manifest links with `ibex-web-core` `URL`.
+  - `GET /v1/projects/{slug}/summary` — Tokio → `VmPool` (`src/vm_pool.rs`) → `handlers/api.ts` (`.ibc`) over SQLite + `.ibx.ts` rollout kernel + `ibex-web-core` `URL`.
+  - `POST /graphql` — full `graphql-js` (`16.15.0`) + `@expo/entity` (`0.72.0`) running inside `ibex-vm` (`ProjectEntity`, `UpdateEntity`, cross-entity `EntityPrivacyPolicy`, `DataLoader` turn-boundary batching via `setImmediate` prelude cap, `CapraSqliteDatabaseAdapter` → parameterized SQLite `IN (...)`, `CapraCacheAdapter` → shared Rust read-through cache, `ibex-web-core` `crypto.randomUUID()` & `URL`, and `.ibx.ts` `rolloutDecision`).
 - **Measured numbers (macOS arm64, `cargo build --release`):**
-  - Stripped single-binary size (`target/release/capra`): **`3.7 MiB`**.
-  - Warm `RealmTemplate` in-place reset: **`12 µs`** (cold first reset `65 µs`), **`12` fuel units** for `handleProjectSummary`.
-  - Verification: **`5/5`** integration tests passing under both default and `IBEX_GC_STRESS=1` runs (including `10/10` bit-exact C11 ↔ `.ibc` parity and a 48-request concurrent burst across 4 workers), `cargo clippy --all-targets -- -D warnings`, `node scripts/caps.mjs` (7/7 categories), `node scripts/caps.test.mjs` (19/19), `node scripts/issue.mjs check`, and `./ref-check` (0 errors) all green.
+  - Stripped single-binary size (`target/release/capra`, incl. bundled SQLite 3): **`6.1 MiB`**.
+  - Pre-warmed `RealmTemplate` size (holding `graphql-js` + `@expo/entity` + `capraSchema` + `ibex-web-core`): **`269 KiB`** (`276,432` B); warm in-place reset **`273 µs`**.
+  - DataLoader batching + read-through cache (`projectsBySlugs` + nested updates + cross-entity parent privacy checks): **`3` batched SQLite SELECTs cold** (down from `8` unbatched) → **`1` SELECT warm** (`≥ 4` cache hits).
+  - Verification: **`10/10`** integration tests passing under both default (`0.20s`) and `IBEX_GC_STRESS=1` (`3.91s`) runs (including `10/10` bit-exact C11 ↔ `.ibc` parity, `@expo/entity` privacy enforcement, SQLite mutations, and 24-request concurrent viewer isolation), `cargo clippy --all-targets -- -D warnings`, `node scripts/caps.mjs`, `node scripts/caps.test.mjs`, `node scripts/issue.mjs check`, and `./ref-check` all green.
 
 ## Open Questions (Next Planning Forks)
 

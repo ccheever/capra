@@ -1,5 +1,6 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use capra::db::{ALICE_USER_ID, BOB_USER_ID};
 use capra::kernels::{self, ROLLOUT_PARITY_IBC, RolloutDecision};
 use capra::vm_pool::VmPoolConfig;
 use capra::{AppState, build_router};
@@ -7,7 +8,7 @@ use http_body_util::BodyExt;
 use ibex_seam::{alloc_uint8_array_from_bytes, read_uint8_bytes};
 use ibex_value::Value;
 use ibex_vm::{Vm, VmConfig};
-use serde_json::Value as JsonValue;
+use serde_json::{Value as JsonValue, json};
 use tower::ServiceExt;
 
 async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
@@ -17,6 +18,31 @@ async fn body_bytes(resp: axum::response::Response) -> Vec<u8> {
         .expect("collect body")
         .to_bytes()
         .to_vec()
+}
+
+async fn post_graphql(
+    app: &axum::Router,
+    viewer_user_id: Option<&str>,
+    body: JsonValue,
+) -> (StatusCode, axum::http::HeaderMap, JsonValue) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri("/graphql")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(uid) = viewer_user_id {
+        builder = builder.header("x-capra-user-id", uid);
+    }
+    let resp = app
+        .clone()
+        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let bytes = body_bytes(resp).await;
+    let parsed: JsonValue = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|e| panic!("invalid json ({e}): {}", String::from_utf8_lossy(&bytes)));
+    (status, headers, parsed)
 }
 
 #[tokio::test]
@@ -47,7 +73,6 @@ async fn rollout_evaluate_direct_c11_kernel() {
         .expect("AppState");
     let app = build_router(state);
 
-    // 1. Compatible runtime + 100% rollout -> "serve"
     let resp = app
         .clone()
         .oneshot(
@@ -70,7 +95,6 @@ async fn rollout_evaluate_direct_c11_kernel() {
     let bucket = json["bucket"].as_i64().unwrap();
     assert!((0..100).contains(&bucket));
 
-    // 2. Incompatible runtime -> "incompatible"
     let resp = app
         .clone()
         .oneshot(
@@ -89,7 +113,6 @@ async fn rollout_evaluate_direct_c11_kernel() {
     let json: JsonValue = serde_json::from_slice(&body_bytes(resp).await).unwrap();
     assert_eq!(json["decision"], "incompatible");
 
-    // 3. Out-of-range rolloutPct rejected by nominal Brand<Ranged<0, 100>, "RolloutPct">
     let resp = app
         .oneshot(
             Request::builder()
@@ -199,26 +222,24 @@ async fn project_summary_async_ibex_vm_handler() {
 
     let updates = json["updates"].as_array().unwrap();
     assert_eq!(updates.len(), 3);
-    assert_eq!(updates[0]["decision"], "incompatible"); // 54.0.0 != 53.0.0
-    assert_eq!(updates[2]["decision"], "serve"); // 53.0.0 @ 100%
+    assert_eq!(updates[0]["decision"], "incompatible");
+    assert_eq!(updates[2]["decision"], "serve");
 
-    // Verify exact agreement with direct C11 kernel call on the 50% staged rollout.
     let (expected_decision, expected_bucket) =
         kernels::evaluate_rollout("device-42", "53.0.0", "53.0.0", 50).unwrap();
     assert_eq!(updates[1]["decision"], expected_decision.as_str());
     assert_eq!(updates[1]["bucket"], expected_bucket);
     let expected_eligible = if expected_decision == RolloutDecision::Serve {
-        "upd_staged_53"
+        "44444444-4444-4444-8444-444444444442"
     } else {
-        "upd_stable_53"
+        "44444444-4444-4444-8444-444444444443"
     };
     assert_eq!(json["eligibleUpdateId"], expected_eligible);
     assert_eq!(
         updates[2]["manifestUrl"],
-        "https://u.expo.dev/v1/manifests/expo-go/upd_stable_53?channel=production"
+        "https://u.expo.dev/v1/manifests/expo-go/44444444-4444-4444-8444-444444444443?channel=production"
     );
 
-    // 404 for unknown project slug
     let resp_404 = app
         .oneshot(
             Request::builder()
@@ -263,6 +284,348 @@ async fn project_summary_concurrent_burst_is_isolated() {
             assert_eq!(json["found"], true);
             assert_eq!(json["slug"], slug);
             assert!(json["eligibleUpdateId"].is_string());
+        }));
+    }
+
+    for h in handles {
+        h.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn graphql_query_project_updates_and_ibx_rollout_kernel() {
+    let state = AppState::new(VmPoolConfig::default(), tokio::runtime::Handle::current())
+        .expect("AppState");
+    let app = build_router(state);
+
+    let query = r#"
+      query ProjectWithUpdates($slug: String!, $deviceId: String!, $rt: String!) {
+        viewer {
+          id
+          isAuthenticated
+        }
+        project(slug: $slug) {
+          id
+          slug
+          name
+          plan
+          isPublic
+          updates {
+            id
+            channel
+            runtimeVersion
+            rolloutPct
+            manifestUrl
+            rolloutDecision(deviceId: $deviceId, runtimeVersion: $rt) {
+              decision
+              bucket
+            }
+          }
+        }
+      }
+    "#;
+
+    let (status, headers, json) = post_graphql(
+        &app,
+        None,
+        json!({
+            "query": query,
+            "variables": {
+                "slug": "expo-go",
+                "deviceId": "device-42",
+                "rt": "53.0.0"
+            }
+        }),
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["x-capra-tier"], "ibex-vm-graphql-entity");
+    assert!(json.get("errors").is_none(), "unexpected errors: {json}");
+    assert_eq!(json["data"]["viewer"]["isAuthenticated"], false);
+    assert_eq!(json["data"]["project"]["name"], "Expo Go");
+    assert_eq!(json["data"]["project"]["isPublic"], true);
+
+    let updates = json["data"]["project"]["updates"].as_array().unwrap();
+    assert_eq!(updates.len(), 3);
+    assert_eq!(updates[0]["rolloutDecision"]["decision"], "incompatible");
+    assert_eq!(updates[2]["rolloutDecision"]["decision"], "serve");
+
+    let (expected_decision, expected_bucket) =
+        kernels::evaluate_rollout("device-42", "53.0.0", "53.0.0", 50).unwrap();
+    assert_eq!(
+        updates[1]["rolloutDecision"]["decision"],
+        expected_decision.as_str()
+    );
+    assert_eq!(updates[1]["rolloutDecision"]["bucket"], expected_bucket);
+    assert_eq!(
+        updates[2]["manifestUrl"],
+        "https://u.expo.dev/v1/manifests/expo-go/44444444-4444-4444-8444-444444444443?channel=production"
+    );
+}
+
+#[tokio::test]
+async fn graphql_entity_privacy_policy_enforced() {
+    let state = AppState::new(VmPoolConfig::default(), tokio::runtime::Handle::current())
+        .expect("AppState");
+    let app = build_router(state);
+
+    let query = r#"
+      query {
+        project(slug: "secret-internal") {
+          id
+          name
+          isPublic
+          updates {
+            id
+            message
+          }
+        }
+      }
+    "#;
+
+    // 1. Anonymous viewer -> denied by ProjectPrivacyPolicy
+    let (status, _, anon_json) = post_graphql(&app, None, json!({ "query": query })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(anon_json["data"]["project"].is_null());
+    assert!(
+        anon_json["errors"].as_array().is_some_and(|e| !e.is_empty()),
+        "expected authorization error for anonymous viewer, got: {anon_json}"
+    );
+
+    // 2. Alice (non-owner) -> denied by ProjectPrivacyPolicy
+    let (status, _, alice_json) =
+        post_graphql(&app, Some(ALICE_USER_ID), json!({ "query": query })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(alice_json["data"]["project"].is_null());
+    assert!(
+        alice_json["errors"].as_array().is_some_and(|e| !e.is_empty()),
+        "expected authorization error for Alice, got: {alice_json}"
+    );
+
+    // 3. Bob (owner) -> allowed for both ProjectEntity and nested UpdateEntity!
+    let (status, _, bob_json) =
+        post_graphql(&app, Some(BOB_USER_ID), json!({ "query": query })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        bob_json.get("errors").is_none(),
+        "unexpected error for owner Bob: {bob_json}"
+    );
+    assert_eq!(bob_json["data"]["project"]["name"], "Secret Internal");
+    assert_eq!(bob_json["data"]["project"]["isPublic"], false);
+    assert_eq!(
+        bob_json["data"]["project"]["updates"][0]["message"],
+        "Confidential internal build"
+    );
+}
+
+#[tokio::test]
+async fn graphql_dataloader_batches_queries_and_uses_read_through_cache() {
+    let state = AppState::new(VmPoolConfig::default(), tokio::runtime::Handle::current())
+        .expect("AppState");
+    let db = state.db.clone();
+    let app = build_router(state);
+
+    db.clear_cache();
+    db.reset_select_count();
+
+    let query = r#"
+      query {
+        projectsBySlugs(slugs: ["expo-go", "exact3-shop"]) {
+          id
+          slug
+          updates {
+            id
+            channel
+          }
+        }
+      }
+    "#;
+
+    // Cold request: 2 projects + 4 nested updates (each checking parent project privacy by ID)
+    // would take 8 unbatched SQLite SELECTs, but DataLoader batches them into exactly 3:
+    //   1. SELECT ... FROM projects WHERE slug IN (?, ?)
+    //   2. SELECT ... FROM updates  WHERE project_id IN (?, ?)
+    //   3. SELECT ... FROM projects WHERE id IN (?, ?)   (cross-entity UpdatePrivacyPolicy)
+    let (status, _, json) = post_graphql(&app, None, json!({ "query": query })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json.get("errors").is_none(), "unexpected errors: {json}");
+    let projects = json["data"]["projectsBySlugs"].as_array().unwrap();
+    assert_eq!(projects.len(), 2);
+    assert_eq!(projects[0]["slug"], "expo-go");
+    assert_eq!(projects[0]["updates"].as_array().unwrap().len(), 3);
+    assert_eq!(projects[1]["slug"], "exact3-shop");
+    assert_eq!(projects[1]["updates"].as_array().unwrap().len(), 1);
+
+    let cold_selects = db.select_count();
+    assert_eq!(
+        cold_selects, 3,
+        "expected DataLoader batching to emit exactly 3 batched SQLite SELECTs (down from 8 unbatched), got {cold_selects}"
+    );
+
+    // Warm request: cached ProjectEntity lookups (both by slug and by ID) hit the shared Rust
+    // cache, leaving only 1 SQLite SELECT (the non-cached `updates WHERE project_id IN (...)`).
+    db.reset_select_count();
+    let (status, _, json2) = post_graphql(&app, None, json!({ "query": query })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(json2.get("errors").is_none(), "unexpected errors: {json2}");
+    assert!(
+        db.cache_hits() >= 4,
+        "expected >= 4 entity cache hits on warm query (2 slug + 2 id), got {}",
+        db.cache_hits()
+    );
+    assert_eq!(
+        db.select_count(),
+        1,
+        "expected cached projects to skip project SQL SELECTs, leaving only 1 batched updates query"
+    );
+}
+
+#[tokio::test]
+async fn graphql_mutations_persist_to_sqlite_with_cross_entity_privacy() {
+    let state = AppState::new(VmPoolConfig::default(), tokio::runtime::Handle::current())
+        .expect("AppState");
+    let app = build_router(state);
+
+    let create_project = r#"
+      mutation {
+        createProject(slug: "capra-demo", name: "Capra Demo", plan: "pro", isPublic: false) {
+          id
+          slug
+          ownerId
+          name
+          isPublic
+        }
+      }
+    "#;
+
+    // 1. Anonymous cannot create a project.
+    let (_, _, anon_mut) = post_graphql(&app, None, json!({ "query": create_project })).await;
+    assert!(
+        anon_mut["errors"].as_array().is_some_and(|e| !e.is_empty()),
+        "anonymous createProject should fail: {anon_mut}"
+    );
+
+    // 2. Alice creates a private project (mints real RFC 4122 v4 UUID via ibex-web-core crypto).
+    let (_, _, created) =
+        post_graphql(&app, Some(ALICE_USER_ID), json!({ "query": create_project })).await;
+    assert!(
+        created.get("errors").is_none(),
+        "Alice createProject failed: {created}"
+    );
+    let project_id = created["data"]["createProject"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(project_id.len(), 36);
+    assert_eq!(created["data"]["createProject"]["ownerId"], ALICE_USER_ID);
+    assert_eq!(created["data"]["createProject"]["isPublic"], false);
+
+    // 3. Bob cannot publish an update to Alice's project (cross-entity UpdatePrivacyPolicy!).
+    let create_update = r#"
+      mutation CreateUpd($pid: ID!) {
+        createUpdate(
+          projectId: $pid,
+          channel: "preview",
+          runtimeVersion: "54.0.0",
+          rolloutPct: 75,
+          message: "Published via @expo/entity"
+        ) {
+          id
+          channel
+          rolloutPct
+          message
+        }
+      }
+    "#;
+    let (_, _, bob_upd) = post_graphql(
+        &app,
+        Some(BOB_USER_ID),
+        json!({ "query": create_update, "variables": { "pid": project_id } }),
+    )
+    .await;
+    assert!(
+        bob_upd["errors"].as_array().is_some_and(|e| !e.is_empty()),
+        "Bob createUpdate on Alice's project should be denied: {bob_upd}"
+    );
+
+    // 4. Alice publishes an update to her project.
+    let (_, _, alice_upd) = post_graphql(
+        &app,
+        Some(ALICE_USER_ID),
+        json!({ "query": create_update, "variables": { "pid": project_id } }),
+    )
+    .await;
+    assert!(
+        alice_upd.get("errors").is_none(),
+        "Alice createUpdate failed: {alice_upd}"
+    );
+    assert_eq!(alice_upd["data"]["createUpdate"]["rolloutPct"], 75);
+
+    // 5. Subsequent request as Alice reads back both persisted records from SQLite;
+    //    anonymous viewer is still denied because `isPublic: false`.
+    let read_back = r#"
+      query {
+        project(slug: "capra-demo") {
+          name
+          updates {
+            channel
+            message
+          }
+        }
+      }
+    "#;
+    let (_, _, alice_read) =
+        post_graphql(&app, Some(ALICE_USER_ID), json!({ "query": read_back })).await;
+    assert!(alice_read.get("errors").is_none(), "{alice_read}");
+    assert_eq!(alice_read["data"]["project"]["name"], "Capra Demo");
+    assert_eq!(
+        alice_read["data"]["project"]["updates"][0]["message"],
+        "Published via @expo/entity"
+    );
+
+    let (_, _, anon_read) = post_graphql(&app, None, json!({ "query": read_back })).await;
+    assert!(anon_read["data"]["project"].is_null());
+    assert!(anon_read["errors"].as_array().is_some_and(|e| !e.is_empty()));
+}
+
+#[tokio::test]
+async fn graphql_concurrent_burst_isolates_viewer_contexts() {
+    let state = AppState::new(
+        VmPoolConfig {
+            worker_count: 4,
+            ..Default::default()
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .expect("AppState");
+    let app = build_router(state);
+
+    let query = r#"
+      query {
+        viewer { id isAuthenticated }
+        project(slug: "secret-internal") { name }
+      }
+    "#;
+
+    let mut handles = Vec::new();
+    for i in 0..24 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            let viewer = match i % 3 {
+                0 => Some(BOB_USER_ID),
+                1 => Some(ALICE_USER_ID),
+                _ => None,
+            };
+            let (status, _, json) = post_graphql(&app, viewer, json!({ "query": query })).await;
+            assert_eq!(status, StatusCode::OK);
+            if viewer == Some(BOB_USER_ID) {
+                assert!(json.get("errors").is_none(), "Bob failed: {json}");
+                assert_eq!(json["data"]["project"]["name"], "Secret Internal");
+            } else {
+                assert!(json["data"]["project"].is_null(), "leaked private project to {viewer:?}: {json}");
+                assert!(json["errors"].as_array().is_some_and(|e| !e.is_empty()));
+            }
         }));
     }
 
