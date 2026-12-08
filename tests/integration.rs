@@ -213,7 +213,7 @@ async fn project_summary_async_ibex_vm_handler() {
 
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers()["x-capra-tier"], "ibex-vm-async");
-    assert!(resp.headers().contains_key("x-capra-vm-reset-us"));
+    assert!(resp.headers().contains_key("x-capra-vm-exec-us"));
     assert!(resp.headers().contains_key("x-capra-vm-fuel"));
 
     let json: JsonValue = serde_json::from_slice(&body_bytes(resp).await).unwrap();
@@ -631,5 +631,66 @@ async fn graphql_concurrent_burst_isolates_viewer_contexts() {
 
     for h in handles {
         h.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn graphql_multiplexes_slow_io_on_single_vm_worker() {
+    let gc_stress = std::env::var("IBEX_GC_STRESS").is_ok();
+    let db = capra::db::SqliteDb::in_memory_seeded()
+        .expect("db")
+        .with_simulated_delay(std::time::Duration::from_millis(25));
+    let state = AppState::with_db(
+        db,
+        VmPoolConfig {
+            worker_count: 1,
+            request_timeout: if gc_stress {
+                std::time::Duration::from_secs(30)
+            } else {
+                std::time::Duration::from_secs(3)
+            },
+            ..Default::default()
+        },
+        tokio::runtime::Handle::current(),
+    )
+    .expect("AppState");
+    let app = build_router(state);
+
+    let query = r#"
+      query {
+        projectsBySlugs(slugs: ["expo-go", "exact3-shop"]) {
+          slug
+          updates { id }
+        }
+      }
+    "#;
+
+    // Warm the parsed query cache first (also clears cold startup jitter).
+    let (status, _, _) = post_graphql(&app, None, json!({ "query": query })).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Fire 16 concurrent GraphQL requests onto ONE single-threaded `ibex-vm` worker where
+    // every SQLite fetch has a 25ms async sleep. Serialized execution would take >= 400ms;
+    // multiplexed execution overlaps all 16 I/O waits and completes in ~1 round (~30-100ms).
+    let t0 = std::time::Instant::now();
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let app = app.clone();
+        handles.push(tokio::spawn(async move {
+            let (status, _, json) = post_graphql(&app, None, json!({ "query": query })).await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(json.get("errors").is_none(), "{json}");
+            assert_eq!(json["data"]["projectsBySlugs"].as_array().unwrap().len(), 2);
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    if !gc_stress {
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(
+            elapsed_ms < 250,
+            "16 concurrent 25ms-I/O requests on 1 worker took {elapsed_ms}ms — expected multiplexed overlap (< 250ms)"
+        );
     }
 }

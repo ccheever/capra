@@ -1,14 +1,16 @@
-//! Tokio-bridged pool of dedicated `ibex-vm` worker threads running both REST and
-//! GraphQL + `@expo/entity` async TypeScript handlers.
+//! Tokio-bridged pool of warm, multiplexed `ibex-vm` worker threads.
 //!
 //! Architecture highlights:
 //! - One locked-down `RealmTemplate` captures `ibex-web-core` (`URL`, `TextEncoder`,
-//!   `crypto.randomUUID`), the bundled `@expo/entity` + `graphql-js` runtime, and the
-//!   pre-constructed `GraphQLSchema` ONCE at startup, with a single declared `setImmediate`
-//!   prelude capability rebound per request for `DataLoader` turn-boundary batching.
-//! - Every SQLite and cache capability is minted per request onto `ctx` (zero ambient
-//!   authority), executes asynchronously on Tokio via `HostPromise`, and is unconditionally
-//!   revoked when the request completes.
+//!   `crypto.randomUUID`), bundled `@expo/entity` + `graphql-js`, and the pre-constructed
+//!   `GraphQLSchema` ONCE at startup (with `setImmediate` prelude capability for `DataLoader`).
+//! - Each OS worker thread keeps its `Vm` warm across requests (`0 µs` reset on the hot path,
+//!   retaining `RealmTemplate` for instant sub-millisecond OOM/fault recovery) and multiplexes
+//!   many concurrent requests over ONE unified `WorkerMsg` channel so slow DB/network I/O never
+//!   stalls other requests on the same worker.
+//! - Host capabilities are minted ONCE per worker onto a frozen `host` object (zero ambient
+//!   globals, O(1) `CapTable` slots across unlimited requests), while every GraphQL request
+//!   creates its own fresh `ViewerContext` and per-request `DataLoader`s.
 
 use crate::db::{ProjectRecord, SqliteDb, UpdateRecord};
 use crate::kernels;
@@ -16,9 +18,7 @@ use ibex_seam::serde_bridge::{from_js, to_js};
 use ibex_seam::{get_plain_prop, new_plain_object, set_plain_prop};
 use ibex_value::Value;
 use ibex_vm::cap_table::CapSlot;
-use ibex_vm::promise::{alloc_promise, is_promise, perform_promise_then};
 use ibex_vm::{HostPromise, HostRoot, RealmTemplate, RunOutcome, Vm, VmConfig, VmError};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::cell::RefCell;
@@ -33,20 +33,31 @@ use tokio::sync::oneshot;
 
 const API_IBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/api.ibc"));
 
+#[cfg(feature = "aot")]
+unsafe extern "C" {
+    static capra_api_aot_fns: ibex_vm::abi::IbexAotFn;
+    static capra_api_aot_num_fns: usize;
+    static capra_api_aot_ibc_hash: u64;
+}
+
 #[derive(Clone, Debug)]
 pub struct VmPoolConfig {
     pub worker_count: usize,
     pub max_heap_bytes: usize,
-    pub fuel_budget: u64,
+    pub turn_fuel_budget: u64,
     pub request_timeout: Duration,
 }
 
 impl Default for VmPoolConfig {
     fn default() -> Self {
+        let cores = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(2, 8);
         Self {
-            worker_count: 4,
+            worker_count: cores,
             max_heap_bytes: 32 * 1024 * 1024,
-            fuel_budget: 20_000_000,
+            turn_fuel_budget: 50_000_000,
             request_timeout: Duration::from_secs(3),
         }
     }
@@ -84,33 +95,15 @@ pub struct ProjectSummaryResponse {
     pub updates: Vec<EvaluatedUpdate>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct GraphqlRequestPayload {
-    pub query: String,
-    pub operation_name: Option<String>,
-    pub variables: Option<JsonMap<String, JsonValue>>,
+#[derive(Clone, Debug)]
+pub struct GraphqlRawRequest {
+    pub raw_body: String,
     pub viewer_user_id: Option<String>,
     pub base_url: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GraphqlErrorEntry {
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<Vec<JsonValue>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct GraphqlResponsePayload {
-    pub data: JsonValue,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub errors: Option<Vec<GraphqlErrorEntry>>,
-}
-
 #[derive(Clone, Debug)]
 pub struct ExecutionMetrics {
-    pub reset_us: u64,
     pub exec_us: u64,
     pub fuel_spent: u64,
     pub template_bytes: usize,
@@ -150,9 +143,9 @@ enum Job {
         req: ProjectSummaryRequest,
         reply: oneshot::Sender<Result<Executed<ProjectSummaryResponse>, VmPoolError>>,
     },
-    Graphql {
-        req: GraphqlRequestPayload,
-        reply: oneshot::Sender<Result<Executed<GraphqlResponsePayload>, VmPoolError>>,
+    GraphqlRaw {
+        req: GraphqlRawRequest,
+        reply: oneshot::Sender<Result<Executed<String>, VmPoolError>>,
     },
 }
 
@@ -168,6 +161,28 @@ struct HostCompletion {
     payload: HostCompletionPayload,
 }
 
+enum WorkerMsg {
+    NewJob(Job),
+    HostDone(HostCompletion),
+}
+
+enum ActiveReply {
+    Summary(oneshot::Sender<Result<Executed<ProjectSummaryResponse>, VmPoolError>>),
+    Graphql(oneshot::Sender<Result<Executed<String>, VmPoolError>>),
+}
+
+struct ActiveRequest {
+    reply: ActiveReply,
+    started: Instant,
+    deadline: Instant,
+    fuel_at_start: u64,
+}
+
+enum SettledPayload {
+    Summary(Result<ProjectSummaryResponse, VmPoolError>),
+    Graphql(Result<String, VmPoolError>),
+}
+
 #[derive(Serialize)]
 struct RolloutEvalJs {
     decision: &'static str,
@@ -176,7 +191,7 @@ struct RolloutEvalJs {
 
 #[derive(Clone)]
 pub struct VmPool {
-    workers: Arc<Vec<mpsc::SyncSender<Job>>>,
+    workers: Arc<Vec<mpsc::Sender<WorkerMsg>>>,
     next_worker: Arc<AtomicUsize>,
     template_bytes: usize,
 }
@@ -194,7 +209,8 @@ impl VmPool {
         let mut workers = Vec::with_capacity(worker_count);
 
         for idx in 0..worker_count {
-            let (tx, rx) = mpsc::sync_channel::<Job>(128);
+            let (tx, rx) = mpsc::channel::<WorkerMsg>();
+            let tx_worker = tx.clone();
             let tmpl = Arc::clone(&template);
             let db_worker = db.clone();
             let rt = tokio_handle.clone();
@@ -203,7 +219,16 @@ impl VmPool {
             thread::Builder::new()
                 .name(format!("capra-vm-{idx}"))
                 .spawn(move || {
-                    worker_loop(tmpl, set_imm_slot, template_bytes, cfg, db_worker, rt, rx)
+                    worker_loop(
+                        tmpl,
+                        set_imm_slot,
+                        template_bytes,
+                        cfg,
+                        db_worker,
+                        rt,
+                        tx_worker,
+                        rx,
+                    )
                 })
                 .map_err(|e| format!("failed to spawn vm worker {idx}: {e}"))?;
 
@@ -228,10 +253,10 @@ impl VmPool {
         let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.workers[idx]
-            .try_send(Job::ProjectSummary {
+            .send(WorkerMsg::NewJob(Job::ProjectSummary {
                 req,
                 reply: reply_tx,
-            })
+            }))
             .map_err(|_| VmPoolError::Overloaded)?;
 
         reply_rx
@@ -239,17 +264,17 @@ impl VmPool {
             .map_err(|_| VmPoolError::Internal("vm worker exited".into()))?
     }
 
-    pub async fn graphql(
+    pub async fn graphql_raw(
         &self,
-        req: GraphqlRequestPayload,
-    ) -> Result<Executed<GraphqlResponsePayload>, VmPoolError> {
+        req: GraphqlRawRequest,
+    ) -> Result<Executed<String>, VmPoolError> {
         let idx = self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len();
         let (reply_tx, reply_rx) = oneshot::channel();
         self.workers[idx]
-            .try_send(Job::Graphql {
+            .send(WorkerMsg::NewJob(Job::GraphqlRaw {
                 req,
                 reply: reply_tx,
-            })
+            }))
             .map_err(|_| VmPoolError::Overloaded)?;
 
         reply_rx
@@ -269,8 +294,6 @@ fn build_realm_template(max_heap_bytes: usize) -> Result<(RealmTemplate, CapSlot
     ibex_web_core::install_subtle_crypto(&mut vm)
         .map_err(|e| format!("ibex_web_core::install_subtle_crypto failed: {e}"))?;
 
-    // Prelude capability for `DataLoader`'s turn-boundary batch scheduling (`setImmediate`).
-    // Declared in `capture_realm_template_with_prelude_caps` and rebound on every request reset.
     let (set_imm_fn, set_imm_slot) = vm
         .mint_host_cap(
             "setImmediate",
@@ -284,9 +307,28 @@ fn build_realm_template(max_heap_bytes: usize) -> Result<(RealmTemplate, CapSlot
 
     vm.lockdown_intrinsics();
 
-    let exports = vm
-        .run_module(API_IBC.to_vec())
+    vm.load_module(API_IBC.to_vec())
         .map_err(|e| format!("loading api.ibc failed: {e}"))?;
+
+    #[cfg(feature = "aot")]
+    unsafe {
+        let ptr = (&raw const capra_api_aot_fns) as *const Option<ibex_vm::abi::IbexAotFn>;
+        let slice = core::slice::from_raw_parts(ptr, capra_api_aot_num_fns);
+        vm.register_aot_functions(
+            capra_api_aot_ibc_hash,
+            ibex_vm::abi::IBEX_AOT_ABI_VERSION,
+            slice,
+        )
+        .map_err(|e| format!("register_aot_functions failed: {e}"))?;
+    }
+
+    let exports = match vm
+        .run_loaded_module_stepped()
+        .map_err(|e| format!("running api.ibc failed: {e}"))?
+    {
+        RunOutcome::Completed(v) => v,
+        RunOutcome::OutOfFuel => return Err("api.ibc module init exceeded fuel".into()),
+    };
 
     let tmpl = vm
         .capture_realm_template_with_prelude_caps(exports, &[set_imm_slot])
@@ -295,6 +337,185 @@ fn build_realm_template(max_heap_bytes: usize) -> Result<(RealmTemplate, CapSlot
     Ok((tmpl, set_imm_slot))
 }
 
+struct WarmVmState {
+    vm: Vm,
+    dispatch_summary_root: HostRoot,
+    dispatch_graphql_root: HostRoot,
+    host_obj_root: HostRoot,
+    immediates: Rc<RefCell<Vec<HostRoot>>>,
+    pending_ops: Rc<RefCell<HashMap<u32, HostPromise>>>,
+    next_op_id: Rc<RefCell<u32>>,
+    settled_queue: Rc<RefCell<Vec<(u64, SettledPayload)>>>,
+    request_kinds: Rc<RefCell<HashMap<u64, bool>>>, // true = Graphql, false = Summary
+}
+
+impl WarmVmState {
+    fn init(
+        template: &RealmTemplate,
+        set_imm_slot: CapSlot,
+        config: &VmPoolConfig,
+        db: &SqliteDb,
+        tokio_handle: &tokio::runtime::Handle,
+        msg_tx: &mpsc::Sender<WorkerMsg>,
+    ) -> Result<Self, String> {
+        let mut vm = Vm::new(VmConfig {
+            max_heap_bytes: config.max_heap_bytes,
+            lockdown: false,
+            ..Default::default()
+        })
+        .map_err(|e| format!("worker Vm::new: {e}"))?;
+
+        Self::init_into(
+            &mut vm,
+            template,
+            set_imm_slot,
+            db,
+            tokio_handle,
+            msg_tx,
+        )
+        .map(|parts| Self {
+            vm,
+            dispatch_summary_root: parts.0,
+            dispatch_graphql_root: parts.1,
+            host_obj_root: parts.2,
+            immediates: parts.3,
+            pending_ops: parts.4,
+            next_op_id: parts.5,
+            settled_queue: parts.6,
+            request_kinds: parts.7,
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn init_into(
+        vm: &mut Vm,
+        template: &RealmTemplate,
+        set_imm_slot: CapSlot,
+        db: &SqliteDb,
+        tokio_handle: &tokio::runtime::Handle,
+        msg_tx: &mpsc::Sender<WorkerMsg>,
+    ) -> Result<
+        (
+            HostRoot,
+            HostRoot,
+            HostRoot,
+            Rc<RefCell<Vec<HostRoot>>>,
+            Rc<RefCell<HashMap<u32, HostPromise>>>,
+            Rc<RefCell<u32>>,
+            Rc<RefCell<Vec<(u64, SettledPayload)>>>,
+            Rc<RefCell<HashMap<u64, bool>>>,
+        ),
+        String,
+    > {
+        let immediates: Rc<RefCell<Vec<HostRoot>>> = Rc::new(RefCell::new(Vec::new()));
+        let imm_cb = Rc::clone(&immediates);
+
+        let exports_val = vm
+            .reset_from_template_with_caps(
+                template,
+                vec![(
+                    set_imm_slot,
+                    Box::new(move |vm, _slot, args| {
+                        let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
+                        let root = vm.pin_host_root(cb, 0);
+                        imm_cb.borrow_mut().push(root);
+                        Ok(Value::UNDEFINED)
+                    }),
+                )],
+            )
+            .map_err(|e| format!("reset_from_template_with_caps: {e}"))?;
+
+        let pending_ops: Rc<RefCell<HashMap<u32, HostPromise>>> =
+            Rc::new(RefCell::new(HashMap::new()));
+        let next_op_id = Rc::new(RefCell::new(1u32));
+        let settled_queue: Rc<RefCell<Vec<(u64, SettledPayload)>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let request_kinds: Rc<RefCell<HashMap<u64, bool>>> = Rc::new(RefCell::new(HashMap::new()));
+
+        let (dispatch_summary_root, dispatch_graphql_root, host_obj_root) = {
+            let mut scope = vm.root_scope();
+            let h_exports = scope.root(exports_val);
+
+            let summary_fn = {
+                let exp = scope.get(h_exports);
+                get_plain_prop(scope.vm(), exp, "dispatchProjectSummary")
+                    .map_err(|e| format!("missing dispatchProjectSummary: {e}"))?
+            };
+            let h_summary = scope.root(summary_fn);
+
+            let graphql_fn = {
+                let exp = scope.get(h_exports);
+                get_plain_prop(scope.vm(), exp, "dispatchGraphqlRaw")
+                    .map_err(|e| format!("missing dispatchGraphqlRaw: {e}"))?
+            };
+            let h_graphql = scope.root(graphql_fn);
+
+            let host_obj = new_plain_object(scope.vm(), 12)
+                .map_err(|e| format!("new_plain_object(host): {e}"))?;
+            let h_host = scope.root(host_obj);
+
+            install_worker_host_caps(
+                &mut scope,
+                h_host,
+                &pending_ops,
+                &next_op_id,
+                &settled_queue,
+                &request_kinds,
+                db,
+                tokio_handle,
+                msg_tx,
+            )?;
+
+            let s_val = scope.get(h_summary);
+            let g_val = scope.get(h_graphql);
+            let h_val = scope.get(h_host);
+            let r_s = scope.vm().pin_host_root(s_val, 0);
+            let r_g = scope.vm().pin_host_root(g_val, 0);
+            let r_h = scope.vm().pin_host_root(h_val, 0);
+            (r_s, r_g, r_h)
+        };
+
+        Ok((
+            dispatch_summary_root,
+            dispatch_graphql_root,
+            host_obj_root,
+            immediates,
+            pending_ops,
+            next_op_id,
+            settled_queue,
+            request_kinds,
+        ))
+    }
+
+    fn reset_from_template(
+        &mut self,
+        template: &RealmTemplate,
+        set_imm_slot: CapSlot,
+        db: &SqliteDb,
+        tokio_handle: &tokio::runtime::Handle,
+        msg_tx: &mpsc::Sender<WorkerMsg>,
+    ) -> Result<(), String> {
+        let parts = Self::init_into(
+            &mut self.vm,
+            template,
+            set_imm_slot,
+            db,
+            tokio_handle,
+            msg_tx,
+        )?;
+        self.dispatch_summary_root = parts.0;
+        self.dispatch_graphql_root = parts.1;
+        self.host_obj_root = parts.2;
+        self.immediates = parts.3;
+        self.pending_ops = parts.4;
+        self.next_op_id = parts.5;
+        self.settled_queue = parts.6;
+        self.request_kinds = parts.7;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn worker_loop(
     template: Arc<RealmTemplate>,
     set_imm_slot: CapSlot,
@@ -302,336 +523,338 @@ fn worker_loop(
     config: VmPoolConfig,
     db: SqliteDb,
     tokio_handle: tokio::runtime::Handle,
-    rx: mpsc::Receiver<Job>,
+    msg_tx: mpsc::Sender<WorkerMsg>,
+    msg_rx: mpsc::Receiver<WorkerMsg>,
 ) {
-    let mut vm = Vm::new(VmConfig {
-        max_heap_bytes: config.max_heap_bytes,
-        lockdown: false,
-        ..Default::default()
-    })
-    .expect("worker Vm::new");
+    let mut state = WarmVmState::init(
+        &template,
+        set_imm_slot,
+        &config,
+        &db,
+        &tokio_handle,
+        &msg_tx,
+    )
+    .expect("worker WarmVmState::init");
 
-    while let Ok(job) = rx.recv() {
-        match job {
-            Job::ProjectSummary { req, reply } => {
-                let res = execute_handler(
-                    &mut vm,
-                    &template,
-                    set_imm_slot,
-                    template_bytes,
-                    &config,
-                    "handleProjectSummary",
-                    &req,
-                    |scope, ctx_handle, minted, pending, next_op_id, done_tx| {
-                        install_summary_caps(
-                            scope,
-                            ctx_handle,
-                            minted,
-                            pending,
-                            next_op_id,
-                            done_tx,
-                            &db,
-                            &tokio_handle,
-                        )
-                    },
-                );
-                let _ = reply.send(res);
-            }
-            Job::Graphql { req, reply } => {
-                let res = execute_handler(
-                    &mut vm,
-                    &template,
-                    set_imm_slot,
-                    template_bytes,
-                    &config,
-                    "handleGraphql",
-                    &req,
-                    |scope, ctx_handle, minted, pending, next_op_id, done_tx| {
-                        install_graphql_caps(
-                            scope,
-                            ctx_handle,
-                            minted,
-                            pending,
-                            next_op_id,
-                            done_tx,
-                            &db,
-                            &tokio_handle,
-                        )
-                    },
-                );
-                let _ = reply.send(res);
-            }
-        }
-    }
-}
+    let mut active: HashMap<u64, ActiveRequest> = HashMap::new();
+    let mut next_req_id: u64 = 1;
 
-#[allow(clippy::too_many_arguments)]
-fn execute_handler<Req, Resp, F>(
-    vm: &mut Vm,
-    template: &RealmTemplate,
-    set_imm_slot: CapSlot,
-    template_bytes: usize,
-    config: &VmPoolConfig,
-    export_name: &str,
-    req: &Req,
-    install_caps: F,
-) -> Result<Executed<Resp>, VmPoolError>
-where
-    Req: Serialize,
-    Resp: DeserializeOwned + 'static,
-    F: FnOnce(
-        &mut ibex_vm::RootScope<'_>,
-        ibex_vm::Handle<'_>,
-        &mut Vec<CapSlot>,
-        &Rc<RefCell<HashMap<u32, HostPromise>>>,
-        &Rc<RefCell<u32>>,
-        &mpsc::Sender<HostCompletion>,
-    ) -> Result<(), VmPoolError>,
-{
-    let immediates: Rc<RefCell<Vec<HostRoot>>> = Rc::new(RefCell::new(Vec::new()));
-    let imm_for_cb = Rc::clone(&immediates);
-
-    let t_reset = Instant::now();
-    let exports_val = vm
-        .reset_from_template_with_caps(
-            template,
-            vec![(
-                set_imm_slot,
-                Box::new(move |vm, _slot, args| {
-                    let cb = args.first().copied().unwrap_or(Value::UNDEFINED);
-                    let root = vm.pin_host_root(cb, 0);
-                    imm_for_cb.borrow_mut().push(root);
-                    Ok(Value::UNDEFINED)
-                }),
-            )],
-        )
-        .map_err(|e| VmPoolError::Internal(format!("reset_from_template_with_caps failed: {e}")))?;
-    let reset_us = t_reset.elapsed().as_micros() as u64;
-
-    let t_exec = Instant::now();
-    let deadline = Instant::now() + config.request_timeout;
-    vm.set_fuel_budget(config.fuel_budget);
-    vm.set_deadline(Some(deadline));
-
-    let pending: Rc<RefCell<HashMap<u32, HostPromise>>> = Rc::new(RefCell::new(HashMap::new()));
-    let next_op_id = Rc::new(RefCell::new(1u32));
-    let (done_tx, done_rx) = mpsc::channel::<HostCompletion>();
-    let mut minted_slots: Vec<CapSlot> = Vec::with_capacity(12);
-
-    let outcome = run_scoped_turn::<Req, Resp, F>(
-        vm,
-        exports_val,
-        export_name,
-        req,
-        deadline,
-        &immediates,
-        &pending,
-        &next_op_id,
-        &done_tx,
-        &done_rx,
-        &mut minted_slots,
-        install_caps,
-    );
-
-    // Unconditionally clean up pinned immediate roots & revoke every per-request capability.
-    for root in immediates.borrow_mut().drain(..) {
-        vm.unpin_host_root(root);
-    }
-    for slot in minted_slots {
-        vm.revoke_cap(slot);
-    }
-    vm.set_deadline(None);
-
-    let response = outcome?;
-    Ok(Executed {
-        response,
-        metrics: ExecutionMetrics {
-            reset_us,
-            exec_us: t_exec.elapsed().as_micros() as u64,
-            fuel_spent: vm.fuel_spent(),
-            template_bytes,
-        },
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_scoped_turn<Req, Resp, F>(
-    vm: &mut Vm,
-    exports_val: Value,
-    export_name: &str,
-    req: &Req,
-    deadline: Instant,
-    immediates: &Rc<RefCell<Vec<HostRoot>>>,
-    pending: &Rc<RefCell<HashMap<u32, HostPromise>>>,
-    next_op_id: &Rc<RefCell<u32>>,
-    done_tx: &mpsc::Sender<HostCompletion>,
-    done_rx: &mpsc::Receiver<HostCompletion>,
-    minted_slots: &mut Vec<CapSlot>,
-    install_caps: F,
-) -> Result<Resp, VmPoolError>
-where
-    Req: Serialize,
-    Resp: DeserializeOwned + 'static,
-    F: FnOnce(
-        &mut ibex_vm::RootScope<'_>,
-        ibex_vm::Handle<'_>,
-        &mut Vec<CapSlot>,
-        &Rc<RefCell<HashMap<u32, HostPromise>>>,
-        &Rc<RefCell<u32>>,
-        &mpsc::Sender<HostCompletion>,
-    ) -> Result<(), VmPoolError>,
-{
-    let settled: Rc<RefCell<Option<Result<Resp, VmPoolError>>>> = Rc::new(RefCell::new(None));
-
-    {
-        let mut scope = vm.root_scope();
-        let h_exports = scope.root(exports_val);
-
-        let handler_fn = {
-            let exp = scope.get(h_exports);
-            get_plain_prop(scope.vm(), exp, export_name)
-                .map_err(|e| VmPoolError::Internal(format!("missing export `{export_name}`: {e}")))?
-        };
-        let h_handler = scope.root(handler_fn);
-
-        let req_val = to_js(scope.vm(), req)
-            .map_err(|e| VmPoolError::Internal(format!("to_js(req): {e}")))?;
-        let h_req = scope.root(req_val);
-
-        let ctx_val = new_plain_object(scope.vm(), 10)
-            .map_err(|e| VmPoolError::Internal(format!("new_plain_object: {e}")))?;
-        let h_ctx = scope.root(ctx_val);
-
-        install_caps(
-            &mut scope,
-            h_ctx,
-            minted_slots,
-            pending,
-            next_op_id,
-            done_tx,
-        )?;
-
-        let callee = scope.get(h_handler);
-        let arg_req = scope.get(h_req);
-        let arg_ctx = scope.get(h_ctx);
-        let ret = scope
-            .vm()
-            .call_value(callee, Value::UNDEFINED, &[arg_req, arg_ctx])
-            .map_err(|exc| VmPoolError::JsException(scope.vm().format_value(exc)))?;
-        let h_ret = scope.root(ret);
-
-        let ret_val = scope.get(h_ret);
-        if is_promise(scope.vm(), ret_val) {
-            let settled_ok = Rc::clone(&settled);
-            let (on_ok, ok_slot) = scope
-                .vm()
-                .mint_host_cap(
-                    "__capra_on_fulfill",
-                    Box::new(move |vm, _slot, args| {
-                        let val = args.first().copied().unwrap_or(Value::UNDEFINED);
-                        let parsed = from_js::<Resp>(vm, val)
-                            .map_err(|e| VmPoolError::Internal(format!("from_js(response): {e}")));
-                        *settled_ok.borrow_mut() = Some(parsed);
-                        Ok(Value::UNDEFINED)
-                    }),
-                )
-                .map_err(map_vm_err)?;
-            minted_slots.push(ok_slot);
-            let h_ok = scope.root(on_ok);
-
-            let settled_err = Rc::clone(&settled);
-            let (on_err, err_slot) = scope
-                .vm()
-                .mint_host_cap(
-                    "__capra_on_reject",
-                    Box::new(move |vm, _slot, args| {
-                        let err = args.first().copied().unwrap_or(Value::UNDEFINED);
-                        let msg = vm.format_value(err);
-                        *settled_err.borrow_mut() = Some(Err(VmPoolError::JsException(msg)));
-                        Ok(Value::UNDEFINED)
-                    }),
-                )
-                .map_err(map_vm_err)?;
-            minted_slots.push(err_slot);
-            let h_err = scope.root(on_err);
-
-            let child = alloc_promise(scope.vm())
-                .map_err(|_| VmPoolError::Internal("OOM allocating child promise".into()))?;
-            let promise_ptr = scope
-                .get(h_ret)
-                .as_ptr()
-                .ok_or_else(|| VmPoolError::Internal("expected Promise pointer".into()))?;
-            let ok_fn = scope.get(h_ok);
-            let err_fn = scope.get(h_err);
-            perform_promise_then(scope.vm(), promise_ptr, ok_fn, err_fn, child)
-                .map_err(|_| VmPoolError::Internal("OOM attaching promise reaction".into()))?;
-        } else {
-            let parsed = from_js::<Resp>(scope.vm(), ret_val)
-                .map_err(|e| VmPoolError::Internal(format!("from_js(response): {e}")))?;
-            *settled.borrow_mut() = Some(Ok(parsed));
-        }
-    }
-
-    // Async turn loop: microtasks -> setImmediate (DataLoader batching) -> Tokio completions.
     loop {
-        let remaining_fuel = vm.fuel_remaining();
-        match vm.drain_microtasks_stepped_with_fuel(remaining_fuel) {
-            Ok(RunOutcome::Completed(_)) => {}
-            Ok(RunOutcome::OutOfFuel) => {
-                if Instant::now() >= deadline {
-                    return Err(VmPoolError::Timeout);
-                }
-                return Err(VmPoolError::OutOfFuel);
+        let first_msg = if active.is_empty() {
+            match msg_rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => break,
             }
-            Err(e) => return Err(map_vm_err(e)),
+        } else {
+            let now = Instant::now();
+            let min_deadline = active
+                .values()
+                .map(|r| r.deadline)
+                .min()
+                .unwrap_or(now);
+            let wait = min_deadline.saturating_duration_since(now);
+            match msg_rx.recv_timeout(wait) {
+                Ok(m) => Some(m),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        };
+
+        // Drain the waking message plus any already-queued arrivals/DB completions in one batch.
+        let mut batch = Vec::new();
+        if let Some(m) = first_msg {
+            batch.push(m);
+        }
+        while let Ok(m) = msg_rx.try_recv() {
+            batch.push(m);
         }
 
-        if let Some(result) = settled.borrow_mut().take() {
-            return result;
-        }
+        let mut needs_recovery = false;
+        let mut fault_msg: Option<String> = None;
 
-        // Fire all queued `setImmediate` callbacks (DataLoader batch ticks) after the current
-        // microtask queue empties so concurrent `.load(...)` calls coalesce into one SQL batch.
-        if !immediates.borrow().is_empty() {
-            let batch: Vec<HostRoot> = immediates.borrow_mut().drain(..).collect();
-            for root in batch {
-                let cb_opt = vm.read_host_root(&root);
-                vm.unpin_host_root(root);
-                if let Some(cb) = cb_opt {
-                    vm.call_value(cb, Value::UNDEFINED, &[])
-                        .map_err(|exc| VmPoolError::JsException(vm.format_value(exc)))?;
+        for msg in batch {
+            match msg {
+                WorkerMsg::NewJob(job) => {
+                    let req_id = next_req_id;
+                    next_req_id = next_req_id.wrapping_add(1).max(1);
+                    if let Err(err) = start_job(&mut state, &config, &mut active, req_id, job)
+                        && matches!(err, VmPoolError::Internal(_))
+                        && state.vm.heap.is_poisoned()
+                    {
+                        fault_msg = Some(format!("start_job: {err}"));
+                        needs_recovery = true;
+                        break;
+                    }
+                }
+                WorkerMsg::HostDone(comp) => {
+                    let hp_opt = state.pending_ops.borrow_mut().remove(&comp.op_id);
+                    if let Some(hp) = hp_opt
+                        && let Err(err) = settle_host_completion(&mut state.vm, &hp, comp.payload)
+                        && (state.vm.heap.is_poisoned() || matches!(err, VmPoolError::Internal(_)))
+                    {
+                        fault_msg = Some(format!("settle_host_completion: {err}"));
+                        needs_recovery = true;
+                        break;
+                    }
                 }
             }
-            continue;
         }
 
-        if pending.borrow().is_empty() {
-            return Err(VmPoolError::Internal(
-                "handler Promise remained unsettled with no pending host operations".into(),
-            ));
+        if !needs_recovery
+            && !active.is_empty()
+            && let Err(err) = drive_quiescent_turn(&mut state, &config, active.len())
+            && (state.vm.heap.is_poisoned()
+                || matches!(
+                    err,
+                    VmPoolError::OutOfFuel | VmPoolError::Timeout | VmPoolError::Internal(_)
+                ))
+        {
+            fault_msg = Some(format!("drive_quiescent_turn: {err}"));
+            needs_recovery = true;
         }
 
-        let now = Instant::now();
-        if now >= deadline {
-            return Err(VmPoolError::Timeout);
-        }
-        let wait = deadline.saturating_duration_since(now);
-        let first = done_rx
-            .recv_timeout(wait)
-            .map_err(|_| VmPoolError::Timeout)?;
-
-        let mut ready = vec![first];
-        while let Ok(more) = done_rx.try_recv() {
-            ready.push(more);
-        }
-
-        for comp in ready {
-            let Some(hp) = pending.borrow_mut().remove(&comp.op_id) else {
+        // Deliver every settled response immediately.
+        let settled: Vec<(u64, SettledPayload)> = state.settled_queue.borrow_mut().drain(..).collect();
+        for (req_id, payload) in settled {
+            state.request_kinds.borrow_mut().remove(&req_id);
+            let Some(act) = active.remove(&req_id) else {
                 continue;
             };
-            settle_host_completion(vm, &hp, comp.payload)?;
+            let metrics = ExecutionMetrics {
+                exec_us: act.started.elapsed().as_micros() as u64,
+                fuel_spent: state.vm.fuel_spent().saturating_sub(act.fuel_at_start),
+                template_bytes,
+            };
+            match (act.reply, payload) {
+                (ActiveReply::Summary(tx), SettledPayload::Summary(res)) => {
+                    let _ = tx.send(res.map(|response| Executed { response, metrics }));
+                }
+                (ActiveReply::Graphql(tx), SettledPayload::Graphql(res)) => {
+                    let _ = tx.send(res.map(|response| Executed { response, metrics }));
+                }
+                (ActiveReply::Summary(tx), _) => {
+                    let _ = tx.send(Err(VmPoolError::Internal("mismatched reply kind".into())));
+                }
+                (ActiveReply::Graphql(tx), _) => {
+                    let _ = tx.send(Err(VmPoolError::Internal("mismatched reply kind".into())));
+                }
+            }
+        }
+
+        // Expire any timed-out requests.
+        let now = Instant::now();
+        let expired_ids: Vec<u64> = active
+            .iter()
+            .filter(|(_, r)| now >= r.deadline)
+            .map(|(&id, _)| id)
+            .collect();
+        for id in expired_ids {
+            state.request_kinds.borrow_mut().remove(&id);
+            if let Some(act) = active.remove(&id) {
+                fail_active_reply(act.reply, VmPoolError::Timeout);
+            }
+        }
+
+        // Sub-millisecond `RealmTemplate` fault recovery if heap poisoned or turn failed fatally.
+        if needs_recovery {
+            if let Some(msg) = fault_msg {
+                eprintln!(
+                    "[capra] vm worker recovery ({msg}; poisoned={}, charged={}, cb={}, active={})",
+                    state.vm.heap.is_poisoned(),
+                    state.vm.heap.charged_bytes(),
+                    state.vm.roots.bound_callbacks.len(),
+                    active.len(),
+                );
+            }
+            for (_, act) in active.drain() {
+                fail_active_reply(act.reply, VmPoolError::Internal("vm recovered from fault".into()));
+            }
+            let _ = state.reset_from_template(
+                &template,
+                set_imm_slot,
+                &db,
+                &tokio_handle,
+                &msg_tx,
+            );
         }
     }
+}
+
+fn fail_active_reply(reply: ActiveReply, err: VmPoolError) {
+    match reply {
+        ActiveReply::Summary(tx) => {
+            let _ = tx.send(Err(err));
+        }
+        ActiveReply::Graphql(tx) => {
+            let _ = tx.send(Err(err));
+        }
+    }
+}
+
+fn start_job(
+    state: &mut WarmVmState,
+    config: &VmPoolConfig,
+    active: &mut HashMap<u64, ActiveRequest>,
+    req_id: u64,
+    job: Job,
+) -> Result<(), VmPoolError> {
+    let started = Instant::now();
+    let deadline = started + config.request_timeout;
+    let fuel_at_start = state.vm.fuel_spent();
+    state.vm.set_fuel_budget(config.turn_fuel_budget);
+    state.vm.set_deadline(Some(Instant::now() + config.request_timeout));
+
+    let host_val = state
+        .vm
+        .read_host_root(&state.host_obj_root)
+        .ok_or_else(|| VmPoolError::Internal("missing pinned host_obj_root".into()))?;
+
+    let call_res = match job {
+        Job::ProjectSummary { req, reply } => {
+            state.request_kinds.borrow_mut().insert(req_id, false);
+            active.insert(
+                req_id,
+                ActiveRequest {
+                    reply: ActiveReply::Summary(reply),
+                    started,
+                    deadline,
+                    fuel_at_start,
+                },
+            );
+            let dispatch_fn = state
+                .vm
+                .read_host_root(&state.dispatch_summary_root)
+                .ok_or_else(|| VmPoolError::Internal("missing dispatchProjectSummary".into()))?;
+
+            let mut scope = state.vm.root_scope();
+            let h_fn = scope.root(dispatch_fn);
+            let h_host = scope.root(host_val);
+            let req_val = to_js(scope.vm(), &req)
+                .map_err(|e| VmPoolError::Internal(format!("to_js(summary req): {e}")))?;
+            let h_req = scope.root(req_val);
+            let f = scope.get(h_fn);
+            let a_req = scope.get(h_req);
+            let a_host = scope.get(h_host);
+            scope
+                .vm()
+                .call_value(f, Value::UNDEFINED, &[Value::from_f64(req_id as f64), a_req, a_host])
+                .map_err(|exc| VmPoolError::JsException(scope.vm().format_value(exc)))
+        }
+        Job::GraphqlRaw { req, reply } => {
+            state.request_kinds.borrow_mut().insert(req_id, true);
+            active.insert(
+                req_id,
+                ActiveRequest {
+                    reply: ActiveReply::Graphql(reply),
+                    started,
+                    deadline,
+                    fuel_at_start,
+                },
+            );
+            let dispatch_fn = state
+                .vm
+                .read_host_root(&state.dispatch_graphql_root)
+                .ok_or_else(|| VmPoolError::Internal("missing dispatchGraphqlRaw".into()))?;
+
+            let mut scope = state.vm.root_scope();
+            let h_fn = scope.root(dispatch_fn);
+            let h_host = scope.root(host_val);
+            let raw_ptr = scope
+                .vm()
+                .alloc_str(&req.raw_body)
+                .map_err(|_| VmPoolError::Internal("OOM allocating raw body".into()))?;
+            let h_raw = scope.root(Value::from_string(raw_ptr));
+
+            let viewer_val = match &req.viewer_user_id {
+                Some(uid) => {
+                    let p = scope
+                        .vm()
+                        .alloc_str(uid)
+                        .map_err(|_| VmPoolError::Internal("OOM allocating viewer id".into()))?;
+                    Value::from_string(p)
+                }
+                None => Value::NULL,
+            };
+            let h_viewer = scope.root(viewer_val);
+
+            let base_ptr = scope
+                .vm()
+                .alloc_str(&req.base_url)
+                .map_err(|_| VmPoolError::Internal("OOM allocating baseUrl".into()))?;
+            let h_base = scope.root(Value::from_string(base_ptr));
+
+            let f = scope.get(h_fn);
+            let a_raw = scope.get(h_raw);
+            let a_viewer = scope.get(h_viewer);
+            let a_base = scope.get(h_base);
+            let a_host = scope.get(h_host);
+            scope
+                .vm()
+                .call_value(
+                    f,
+                    Value::UNDEFINED,
+                    &[Value::from_f64(req_id as f64), a_raw, a_viewer, a_base, a_host],
+                )
+                .map_err(|exc| VmPoolError::JsException(scope.vm().format_value(exc)))
+        }
+    };
+
+    state.vm.set_deadline(None);
+    if let Err(err) = call_res {
+        state.request_kinds.borrow_mut().remove(&req_id);
+        if let Some(act) = active.remove(&req_id) {
+            fail_active_reply(act.reply, err);
+        }
+    }
+    Ok(())
+}
+
+fn drive_quiescent_turn(
+    state: &mut WarmVmState,
+    config: &VmPoolConfig,
+    active_count: usize,
+) -> Result<(), VmPoolError> {
+    let turn_deadline = Instant::now() + config.request_timeout;
+    let scaled_fuel = config
+        .turn_fuel_budget
+        .saturating_mul(active_count.max(1) as u64);
+    state.vm.set_fuel_budget(scaled_fuel);
+    state.vm.set_deadline(Some(turn_deadline));
+
+    let res = (|| -> Result<(), VmPoolError> {
+        loop {
+            let remaining = state.vm.fuel_remaining();
+            match state.vm.drain_microtasks_stepped_with_fuel(remaining) {
+                Ok(RunOutcome::Completed(_)) => {}
+                Ok(RunOutcome::OutOfFuel) => {
+                    if Instant::now() >= turn_deadline {
+                        return Err(VmPoolError::Timeout);
+                    }
+                    return Err(VmPoolError::OutOfFuel);
+                }
+                Err(e) => return Err(map_vm_err(e)),
+            }
+
+            if !state.immediates.borrow().is_empty() {
+                let batch: Vec<HostRoot> = state.immediates.borrow_mut().drain(..).collect();
+                for root in batch {
+                    let cb_opt = state.vm.read_host_root(&root);
+                    state.vm.unpin_host_root(root);
+                    if let Some(cb) = cb_opt {
+                        state
+                            .vm
+                            .call_value(cb, Value::UNDEFINED, &[])
+                            .map_err(|exc| VmPoolError::JsException(state.vm.format_value(exc)))?;
+                    }
+                }
+                continue;
+            }
+            return Ok(());
+        }
+    })();
+
+    state.vm.set_deadline(None);
+    res
 }
 
 fn settle_host_completion(
@@ -671,76 +894,116 @@ fn settle_host_completion(
 fn next_op(id_ctr: &Rc<RefCell<u32>>) -> u32 {
     let mut id = id_ctr.borrow_mut();
     let cur = *id;
-    *id += 1;
+    *id = cur.wrapping_add(1).max(1);
     cur
 }
 
-fn install_evaluate_rollout_cap(
-    scope: &mut ibex_vm::RootScope<'_>,
-    h_ctx: ibex_vm::Handle<'_>,
-    minted_slots: &mut Vec<CapSlot>,
-) -> Result<(), VmPoolError> {
-    let (cap_fn, slot) = scope
-        .vm()
-        .mint_host_cap(
-            "evaluateRollout",
-            Box::new(move |vm, _slot, args| {
-                let device_id = args
-                    .first()
-                    .copied()
-                    .and_then(|v| ibex_seam::views::as_str_cow(vm, v).map(|c| c.into_owned()))
-                    .unwrap_or_default();
-                let runtime_ver = args
-                    .get(1)
-                    .copied()
-                    .and_then(|v| ibex_seam::views::as_str_cow(vm, v).map(|c| c.into_owned()))
-                    .unwrap_or_default();
-                let target_ver = args
-                    .get(2)
-                    .copied()
-                    .and_then(|v| ibex_seam::views::as_str_cow(vm, v).map(|c| c.into_owned()))
-                    .unwrap_or_default();
-                let rollout_pct = args.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
-
-                match kernels::evaluate_rollout(&device_id, &runtime_ver, &target_ver, rollout_pct)
-                {
-                    Ok((decision, bucket)) => to_js(
-                        vm,
-                        &RolloutEvalJs {
-                            decision: decision.as_str(),
-                            bucket,
-                        },
-                    )
-                    .map_err(|e| vm.make_type_error(&format!("to_js(rollout): {e}"))),
-                    Err(msg) => Err(vm.make_type_error(&msg)),
-                }
-            }),
-        )
-        .map_err(map_vm_err)?;
-    minted_slots.push(slot);
-    let ctx = scope.get(h_ctx);
-    set_plain_prop(scope.vm(), ctx, "evaluateRollout", cap_fn)
-        .map_err(|e| VmPoolError::Internal(format!("set evaluateRollout: {e}")))
-}
-
 #[allow(clippy::too_many_arguments)]
-fn install_summary_caps(
+fn install_worker_host_caps(
     scope: &mut ibex_vm::RootScope<'_>,
-    h_ctx: ibex_vm::Handle<'_>,
-    minted_slots: &mut Vec<CapSlot>,
+    h_host: ibex_vm::Handle<'_>,
     pending: &Rc<RefCell<HashMap<u32, HostPromise>>>,
     next_op_id: &Rc<RefCell<u32>>,
-    done_tx: &mpsc::Sender<HostCompletion>,
+    settled_queue: &Rc<RefCell<Vec<(u64, SettledPayload)>>>,
+    request_kinds: &Rc<RefCell<HashMap<u64, bool>>>,
     db: &SqliteDb,
     tokio_handle: &tokio::runtime::Handle,
-) -> Result<(), VmPoolError> {
+    msg_tx: &mpsc::Sender<WorkerMsg>,
+) -> Result<(), String> {
+    // 1. settle(reqId, ok, payload)
+    {
+        let sq = Rc::clone(settled_queue);
+        let rk = Rc::clone(request_kinds);
+        let (cap_fn, _) = scope
+            .vm()
+            .mint_host_cap(
+                "settle",
+                Box::new(move |vm, _slot, args| {
+                    let req_id = args.first().and_then(|v| v.as_f64()).unwrap_or(0.0) as u64;
+                    let ok = args.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+                    let val = args.get(2).copied().unwrap_or(Value::UNDEFINED);
+                    let is_graphql = rk.borrow().get(&req_id).copied().unwrap_or(false);
+
+                    let payload = if !ok {
+                        let msg = ibex_seam::views::as_str_cow(vm, val)
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|| vm.format_value(val));
+                        if is_graphql {
+                            SettledPayload::Graphql(Err(VmPoolError::JsException(msg)))
+                        } else {
+                            SettledPayload::Summary(Err(VmPoolError::JsException(msg)))
+                        }
+                    } else if is_graphql {
+                        let json = ibex_seam::views::as_str_cow(vm, val)
+                            .map(|c| c.into_owned())
+                            .ok_or_else(|| vm.make_type_error("expected string JSON result"))?;
+                        SettledPayload::Graphql(Ok(json))
+                    } else {
+                        let parsed = from_js::<ProjectSummaryResponse>(vm, val)
+                            .map_err(|e| VmPoolError::Internal(format!("from_js(summary): {e}")));
+                        SettledPayload::Summary(parsed)
+                    };
+                    sq.borrow_mut().push((req_id, payload));
+                    Ok(Value::UNDEFINED)
+                }),
+            )
+            .map_err(|e| format!("mint settle: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "settle", cap_fn).map_err(|e| format!("set settle: {e}"))?;
+    }
+
+    // 2. evaluateRollout(...) -> direct certified `.ibx.ts` C11 kernel
+    {
+        let (cap_fn, _) = scope
+            .vm()
+            .mint_host_cap(
+                "evaluateRollout",
+                Box::new(move |vm, _slot, args| {
+                    let device_id = args
+                        .first()
+                        .copied()
+                        .and_then(|v| ibex_seam::views::as_str_cow(vm, v).map(|c| c.into_owned()))
+                        .unwrap_or_default();
+                    let runtime_ver = args
+                        .get(1)
+                        .copied()
+                        .and_then(|v| ibex_seam::views::as_str_cow(vm, v).map(|c| c.into_owned()))
+                        .unwrap_or_default();
+                    let target_ver = args
+                        .get(2)
+                        .copied()
+                        .and_then(|v| ibex_seam::views::as_str_cow(vm, v).map(|c| c.into_owned()))
+                        .unwrap_or_default();
+                    let rollout_pct = args.get(3).and_then(|v| v.as_f64()).unwrap_or(0.0) as i32;
+
+                    match kernels::evaluate_rollout(&device_id, &runtime_ver, &target_ver, rollout_pct)
+                    {
+                        Ok((decision, bucket)) => to_js(
+                            vm,
+                            &RolloutEvalJs {
+                                decision: decision.as_str(),
+                                bucket,
+                            },
+                        )
+                        .map_err(|e| vm.make_type_error(&format!("to_js(rollout): {e}"))),
+                        Err(msg) => Err(vm.make_type_error(&msg)),
+                    }
+                }),
+            )
+            .map_err(|e| format!("mint evaluateRollout: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "evaluateRollout", cap_fn)
+            .map_err(|e| format!("set evaluateRollout: {e}"))?;
+    }
+
+    // 3-4. REST summary SQLite lookups
     {
         let p_map = Rc::clone(pending);
         let id_ctr = Rc::clone(next_op_id);
-        let tx = done_tx.clone();
+        let tx = msg_tx.clone();
         let db = db.clone();
         let rt = tokio_handle.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "dbGetProject",
@@ -759,28 +1022,27 @@ fn install_summary_caps(
                     let db_task = db.clone();
                     rt.spawn(async move {
                         let res = db_task.get_project_by_slug(slug).await;
-                        let _ = tx_task.send(HostCompletion {
+                        let _ = tx_task.send(WorkerMsg::HostDone(HostCompletion {
                             op_id,
                             payload: HostCompletionPayload::Project(res),
-                        });
+                        }));
                     });
                     Ok(p_val)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "dbGetProject", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set dbGetProject: {e}")))?;
+            .map_err(|e| format!("mint dbGetProject: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "dbGetProject", cap_fn)
+            .map_err(|e| format!("set dbGetProject: {e}"))?;
     }
 
     {
         let p_map = Rc::clone(pending);
         let id_ctr = Rc::clone(next_op_id);
-        let tx = done_tx.clone();
+        let tx = msg_tx.clone();
         let db = db.clone();
         let rt = tokio_handle.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "dbListUpdates",
@@ -799,56 +1061,41 @@ fn install_summary_caps(
                     let db_task = db.clone();
                     rt.spawn(async move {
                         let res = db_task.list_updates_by_slug(slug).await;
-                        let _ = tx_task.send(HostCompletion {
+                        let _ = tx_task.send(WorkerMsg::HostDone(HostCompletion {
                             op_id,
                             payload: HostCompletionPayload::Updates(res),
-                        });
+                        }));
                     });
                     Ok(p_val)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "dbListUpdates", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set dbListUpdates: {e}")))?;
+            .map_err(|e| format!("mint dbListUpdates: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "dbListUpdates", cap_fn)
+            .map_err(|e| format!("set dbListUpdates: {e}"))?;
     }
 
-    install_evaluate_rollout_cap(scope, h_ctx, minted_slots)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn install_graphql_caps(
-    scope: &mut ibex_vm::RootScope<'_>,
-    h_ctx: ibex_vm::Handle<'_>,
-    minted_slots: &mut Vec<CapSlot>,
-    pending: &Rc<RefCell<HashMap<u32, HostPromise>>>,
-    next_op_id: &Rc<RefCell<u32>>,
-    done_tx: &mpsc::Sender<HostCompletion>,
-    db: &SqliteDb,
-    tokio_handle: &tokio::runtime::Handle,
-) -> Result<(), VmPoolError> {
-    // 1. sqlFetchManyWhere(table, columns, tuples) -> Promise<row[]>
+    // 5-8. `@expo/entity` parameterized SQLite capabilities
     {
         let p_map = Rc::clone(pending);
         let id_ctr = Rc::clone(next_op_id);
-        let tx = done_tx.clone();
+        let tx = msg_tx.clone();
         let db = db.clone();
         let rt = tokio_handle.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "sqlFetchManyWhere",
                 Box::new(move |vm, _slot, args| {
-                    let table: String = from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
-                        .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
+                    let table: String =
+                        from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
+                            .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
                     let columns: Vec<String> =
                         from_js(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))
                             .map_err(|e| vm.make_type_error(&format!("columns arg: {e}")))?;
                     let tuples: Vec<Vec<JsonValue>> =
                         from_js(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))
                             .map_err(|e| vm.make_type_error(&format!("tuples arg: {e}")))?;
-
                     let op_id = next_op(&id_ctr);
                     let (p_val, hp) = vm
                         .create_host_promise(op_id)
@@ -858,39 +1105,37 @@ fn install_graphql_caps(
                     let db_task = db.clone();
                     rt.spawn(async move {
                         let res = db_task.entity_fetch_many_where(table, columns, tuples).await;
-                        let _ = tx_task.send(HostCompletion {
+                        let _ = tx_task.send(WorkerMsg::HostDone(HostCompletion {
                             op_id,
                             payload: HostCompletionPayload::SqlRows(res),
-                        });
+                        }));
                     });
                     Ok(p_val)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "sqlFetchManyWhere", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set sqlFetchManyWhere: {e}")))?;
+            .map_err(|e| format!("mint sqlFetchManyWhere: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "sqlFetchManyWhere", cap_fn)
+            .map_err(|e| format!("set sqlFetchManyWhere: {e}"))?;
     }
 
-    // 2. sqlInsert(table, row) -> Promise<row[]>
     {
         let p_map = Rc::clone(pending);
         let id_ctr = Rc::clone(next_op_id);
-        let tx = done_tx.clone();
+        let tx = msg_tx.clone();
         let db = db.clone();
         let rt = tokio_handle.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "sqlInsert",
                 Box::new(move |vm, _slot, args| {
-                    let table: String = from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
-                        .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
+                    let table: String =
+                        from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
+                            .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
                     let row: JsonMap<String, JsonValue> =
                         from_js(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))
                             .map_err(|e| vm.make_type_error(&format!("row arg: {e}")))?;
-
                     let op_id = next_op(&id_ctr);
                     let (p_val, hp) = vm
                         .create_host_promise(op_id)
@@ -900,44 +1145,43 @@ fn install_graphql_caps(
                     let db_task = db.clone();
                     rt.spawn(async move {
                         let res = db_task.entity_insert(table, row).await;
-                        let _ = tx_task.send(HostCompletion {
+                        let _ = tx_task.send(WorkerMsg::HostDone(HostCompletion {
                             op_id,
                             payload: HostCompletionPayload::SqlRows(res),
-                        });
+                        }));
                     });
                     Ok(p_val)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "sqlInsert", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set sqlInsert: {e}")))?;
+            .map_err(|e| format!("mint sqlInsert: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "sqlInsert", cap_fn)
+            .map_err(|e| format!("set sqlInsert: {e}"))?;
     }
 
-    // 3. sqlUpdate(table, idCol, idVal, patch) -> Promise<number>
     {
         let p_map = Rc::clone(pending);
         let id_ctr = Rc::clone(next_op_id);
-        let tx = done_tx.clone();
+        let tx = msg_tx.clone();
         let db = db.clone();
         let rt = tokio_handle.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "sqlUpdate",
                 Box::new(move |vm, _slot, args| {
-                    let table: String = from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
-                        .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
-                    let id_col: String = from_js(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))
-                        .map_err(|e| vm.make_type_error(&format!("idCol arg: {e}")))?;
+                    let table: String =
+                        from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
+                            .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
+                    let id_col: String =
+                        from_js(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))
+                            .map_err(|e| vm.make_type_error(&format!("idCol arg: {e}")))?;
                     let id_val: JsonValue =
                         from_js(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))
                             .map_err(|e| vm.make_type_error(&format!("idVal arg: {e}")))?;
                     let patch: JsonMap<String, JsonValue> =
                         from_js(vm, args.get(3).copied().unwrap_or(Value::UNDEFINED))
                             .map_err(|e| vm.make_type_error(&format!("patch arg: {e}")))?;
-
                     let op_id = next_op(&id_ctr);
                     let (p_val, hp) = vm
                         .create_host_promise(op_id)
@@ -947,41 +1191,40 @@ fn install_graphql_caps(
                     let db_task = db.clone();
                     rt.spawn(async move {
                         let res = db_task.entity_update(table, id_col, id_val, patch).await;
-                        let _ = tx_task.send(HostCompletion {
+                        let _ = tx_task.send(WorkerMsg::HostDone(HostCompletion {
                             op_id,
                             payload: HostCompletionPayload::SqlCount(res),
-                        });
+                        }));
                     });
                     Ok(p_val)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "sqlUpdate", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set sqlUpdate: {e}")))?;
+            .map_err(|e| format!("mint sqlUpdate: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "sqlUpdate", cap_fn)
+            .map_err(|e| format!("set sqlUpdate: {e}"))?;
     }
 
-    // 4. sqlDelete(table, idCol, idVal) -> Promise<number>
     {
         let p_map = Rc::clone(pending);
         let id_ctr = Rc::clone(next_op_id);
-        let tx = done_tx.clone();
+        let tx = msg_tx.clone();
         let db = db.clone();
         let rt = tokio_handle.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "sqlDelete",
                 Box::new(move |vm, _slot, args| {
-                    let table: String = from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
-                        .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
-                    let id_col: String = from_js(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))
-                        .map_err(|e| vm.make_type_error(&format!("idCol arg: {e}")))?;
+                    let table: String =
+                        from_js(vm, args.first().copied().unwrap_or(Value::UNDEFINED))
+                            .map_err(|e| vm.make_type_error(&format!("table arg: {e}")))?;
+                    let id_col: String =
+                        from_js(vm, args.get(1).copied().unwrap_or(Value::UNDEFINED))
+                            .map_err(|e| vm.make_type_error(&format!("idCol arg: {e}")))?;
                     let id_val: JsonValue =
                         from_js(vm, args.get(2).copied().unwrap_or(Value::UNDEFINED))
                             .map_err(|e| vm.make_type_error(&format!("idVal arg: {e}")))?;
-
                     let op_id = next_op(&id_ctr);
                     let (p_val, hp) = vm
                         .create_host_promise(op_id)
@@ -991,25 +1234,24 @@ fn install_graphql_caps(
                     let db_task = db.clone();
                     rt.spawn(async move {
                         let res = db_task.entity_delete(table, id_col, id_val).await;
-                        let _ = tx_task.send(HostCompletion {
+                        let _ = tx_task.send(WorkerMsg::HostDone(HostCompletion {
                             op_id,
                             payload: HostCompletionPayload::SqlCount(res),
-                        });
+                        }));
                     });
                     Ok(p_val)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "sqlDelete", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set sqlDelete: {e}")))?;
+            .map_err(|e| format!("mint sqlDelete: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "sqlDelete", cap_fn)
+            .map_err(|e| format!("set sqlDelete: {e}"))?;
     }
 
-    // 5-7. Shared read-through entity cache capabilities (Redis stand-in).
+    // 9-11. Shared read-through entity cache capabilities
     {
         let db = db.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "cacheLoadMany",
@@ -1021,16 +1263,15 @@ fn install_graphql_caps(
                     to_js(vm, &results).map_err(|e| vm.make_type_error(&format!("to_js cache: {e}")))
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "cacheLoadMany", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set cacheLoadMany: {e}")))?;
+            .map_err(|e| format!("mint cacheLoadMany: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "cacheLoadMany", cap_fn)
+            .map_err(|e| format!("set cacheLoadMany: {e}"))?;
     }
 
     {
         let db = db.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "cacheSetMany",
@@ -1042,16 +1283,15 @@ fn install_graphql_caps(
                     Ok(Value::UNDEFINED)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "cacheSetMany", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set cacheSetMany: {e}")))?;
+            .map_err(|e| format!("mint cacheSetMany: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "cacheSetMany", cap_fn)
+            .map_err(|e| format!("set cacheSetMany: {e}"))?;
     }
 
     {
         let db = db.clone();
-        let (cap_fn, slot) = scope
+        let (cap_fn, _) = scope
             .vm()
             .mint_host_cap(
                 "cacheInvalidateMany",
@@ -1063,14 +1303,13 @@ fn install_graphql_caps(
                     Ok(Value::UNDEFINED)
                 }),
             )
-            .map_err(map_vm_err)?;
-        minted_slots.push(slot);
-        let ctx = scope.get(h_ctx);
-        set_plain_prop(scope.vm(), ctx, "cacheInvalidateMany", cap_fn)
-            .map_err(|e| VmPoolError::Internal(format!("set cacheInvalidateMany: {e}")))?;
+            .map_err(|e| format!("mint cacheInvalidateMany: {e}"))?;
+        let host = scope.get(h_host);
+        set_plain_prop(scope.vm(), host, "cacheInvalidateMany", cap_fn)
+            .map_err(|e| format!("set cacheInvalidateMany: {e}"))?;
     }
 
-    install_evaluate_rollout_cap(scope, h_ctx, minted_slots)
+    Ok(())
 }
 
 fn map_vm_err(err: VmError) -> VmPoolError {

@@ -265,25 +265,44 @@ class CapraCacheAdapterProvider implements IEntityCacheAdapterProvider {
   }
 }
 
+const SHARED_METRICS = new NoOpEntityMetricsAdapter();
+const SHARED_QUERY_CONTEXT_PROVIDER = new CapraSqliteQueryContextProvider();
+
+let cachedHost: CapraHostCapabilities | null = null;
+let cachedDbFlavors: ReadonlyMap<
+  string,
+  { adapterProvider: IEntityDatabaseAdapterProvider; queryContextProvider: EntityQueryContextProvider }
+> | null = null;
+let cachedCacheFlavors: ReadonlyMap<
+  string,
+  { cacheAdapterProvider: IEntityCacheAdapterProvider }
+> | null = null;
+
+/**
+ * Create a per-request `EntityCompanionProvider` (required by `@expo/entity` so DataLoader
+ * memoization stays strictly request-scoped) while reusing the stateless adapter providers
+ * and flavor maps across requests on the same warm worker.
+ */
 export function createCompanionProvider(host: CapraHostCapabilities): EntityCompanionProvider {
-  return new EntityCompanionProvider(
-    new NoOpEntityMetricsAdapter(),
-    new Map([
+  if (cachedHost !== host || cachedDbFlavors === null || cachedCacheFlavors === null) {
+    cachedHost = host;
+    cachedDbFlavors = new Map([
       [
         "sqlite",
         {
           adapterProvider: new CapraSqliteDatabaseAdapterProvider(host),
-          queryContextProvider: new CapraSqliteQueryContextProvider(),
+          queryContextProvider: SHARED_QUERY_CONTEXT_PROVIDER,
         },
       ],
-    ]),
-    new Map([
+    ]);
+    cachedCacheFlavors = new Map([
       [
         "capra-cache",
         {
           cacheAdapterProvider: new CapraCacheAdapterProvider(host),
         },
       ],
-    ]),
-  );
+    ]);
+  }
+  return new EntityCompanionProvider(SHARED_METRICS, cachedDbFlavors, cachedCacheFlavors);
 }

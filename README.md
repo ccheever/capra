@@ -24,10 +24,12 @@ Rust Server Kernel (src/lib.rs, src/main.rs, src/db.rs — Tokio + Axum + SQLite
   │
   ├── GET  /v1/projects/{slug}/summary    Tokio → VmPool → handlers/api.ts (.ibc) + SQLite
   │
-  └── POST /graphql                       Tokio → VmPool → graphql-js + @expo/entity (.ibc)
-                                          • Pre-warmed 269 KiB RealmTemplate (~273 µs reset)
+  └── POST /graphql                       Tokio → warm multiplexed VmPool → graphql-js + @expo/entity (.ibc)
+                                          • 270 KiB RealmTemplate (0 µs hot-path reset; sub-ms fault recovery)
+                                          • Multiplexes dozens of concurrent slow-I/O requests per worker
+                                          • Bounded parsed/validated document cache + SIMD JSON passthrough
                                           • Turn-boundary setImmediate for DataLoader batching
-                                          • CapraSqliteDatabaseAdapter → parameterized SQLite IN(...)
+                                          • CapraSqliteDatabaseAdapter → prepare_cached SQLite IN(...)
                                           • CapraCacheAdapter → shared Rust read-through cache
                                           • Calls certified rollout.ibx.ts C11 kernel via CapTable
                                           • Cross-entity EntityPrivacyPolicy + crypto.randomUUID()
@@ -41,13 +43,29 @@ Prerequisites: Rust `1.99.1+` (edition 2024, pinned in `rust-toolchain.toml`), C
 # Install handler JS dependencies (@expo/entity + graphql)
 (cd handlers && bun install)
 
-# Run all 10 integration, GraphQL, @expo/entity privacy/DataLoader, and parity tests
+# Run all 11 integration, GraphQL, @expo/entity privacy/DataLoader, multiplexing, and parity tests
 cargo test
 IBEX_GC_STRESS=1 cargo test
 
 # Start the server on http://127.0.0.1:3000 (set CAPRA_DB_PATH=capra.sqlite to persist)
 CAPRA_DB_PATH=capra.sqlite cargo run --release
+
+# Run the apples-to-apples benchmark suite (Capra vs Bun 1.4 vs Node 24 vs Pure Rust)
+node bench/run.mjs
 ```
+
+## Benchmarks (Apple M5 10-core, `bench/run.mjs`, 0 errors, bit-exact parity)
+
+| Server | Size (MiB) | Cold Start | Rollout (`c=64`) | GQL Warm (`c=32`) | GQL Cold (`c=32`) | GQL 10ms DB (`c=64`) | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Capra (interp, 8w)** | **6.1** (bin) | **34.6 ms** | **184,901 RPS** | 7,763 RPS | 6,301 RPS | **1,790 RPS** | **159.8 MiB** (`98` on 10ms) |
+| **Capra (interp, 1w)** | **6.1** (bin) | 39.8 ms | **185,854 RPS** | 1,711 RPS | 1,481 RPS | 1,131 RPS | **56.0 MiB** |
+| **Capra (AOT, 8w)** | 12.0 (bin) | 39.7 ms | 184,507 RPS | 6,467 RPS | 5,640 RPS | 1,762 RPS | 149.1 MiB |
+| **Bun 1.4 (1 proc)** | 59.0 (rt) | 52.1 ms | 169,294 RPS | 14,383 RPS | 11,893 RPS | 1,917 RPS | 106.4 MiB |
+| **Node 24 (1 proc)** | 116.5 (rt) | 88.3 ms | 114,970 RPS | 10,661 RPS | 9,491 RPS | 1,847 RPS | 248.2 MiB |
+| **Pure Rust (`async-graphql`)** | 3.9 (bin) | 12.7 ms | 185,175 RPS | 58,871 RPS | 21,707 RPS | 1,270 RPS | 16.0 MiB |
+
+See [LLP 0001](./llp/0001-rust-ibex3-server-architecture.research.md#finding-7-measured-apples-to-apples-server-benchmarks-capra-vs-bun-node-and-pure-rust) for full methodology, tail latencies, and architectural analysis.
 
 ### Example requests
 

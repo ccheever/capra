@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 description = "Rust API server embedding certified .ibx.ts native kernels and Tokio-bridged ibex-vm async TypeScript handlers"
 
+[features]
+default = []
+aot = ["dep:ibex-aot"]
+
 [dependencies]
 axum = "0.8"
 rusqlite = { version = "0.41", features = ["bundled"] }
@@ -13,15 +17,16 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
 
 # Runtime links ONLY the lean VM/seam/web-core crates — 0 bytes of Oxc / ibex-compile / ibex-ts!
-ibex-value = { git = "https://github.com/expo/ibex3.git", rev = "02e6601a02e94c5d4520dcfbd8fe841a3720fe57" }
-ibex-vm = { git = "https://github.com/expo/ibex3.git", rev = "02e6601a02e94c5d4520dcfbd8fe841a3720fe57" }
-ibex-seam = { git = "https://github.com/expo/ibex3.git", rev = "02e6601a02e94c5d4520dcfbd8fe841a3720fe57", features = ["serde"] }
-ibex-web-core = { git = "https://github.com/expo/ibex3.git", rev = "02e6601a02e94c5d4520dcfbd8fe841a3720fe57", features = ["core", "subtle-crypto"] }
+ibex-value = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514" }
+ibex-vm = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514" }
+ibex-seam = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514", features = ["serde"] }
+ibex-web-core = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514", features = ["core", "subtle-crypto"] }
 
 [build-dependencies]
 # Build-time compilers pinned to the EXACT same ibex3 revision as runtime crates.
-ibex-ts = { git = "https://github.com/expo/ibex3.git", rev = "02e6601a02e94c5d4520dcfbd8fe841a3720fe57" }
-ibex-compile = { git = "https://github.com/expo/ibex3.git", rev = "02e6601a02e94c5d4520dcfbd8fe841a3720fe57" }
+ibex-aot = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514", optional = true }
+ibex-ts = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514" }
+ibex-compile = { git = "https://github.com/expo/ibex3.git", rev = "2eec846c45abc48ae225ab9921f237df45fa0514" }
 cc = "1"
 
 [dev-dependencies]

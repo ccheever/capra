@@ -1,7 +1,7 @@
 //! Capra: Rust (`axum` + `tokio` + `rusqlite`) API & GraphQL server embedding:
 //! 1. Certified `.ibx.ts` native C11 kernels (`src/kernels.rs`, zero JS VM, zero GC), and
-//! 2. A Tokio-bridged `ibex-vm` worker pool (`src/vm_pool.rs`) running async TypeScript
-//!    REST and `graphql-js` + `@expo/entity` handlers compiled ahead-of-time to `.ibc`.
+//! 2. A Tokio-bridged pool of warm multiplexed `ibex-vm` workers (`src/vm_pool.rs`) running
+//!    async TypeScript REST and `graphql-js` + `@expo/entity` handlers compiled ahead of time.
 
 pub mod db;
 pub mod kernels;
@@ -14,8 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use db::SqliteDb;
 use serde::Deserialize;
-use serde_json::{Map as JsonMap, Value as JsonValue};
-use vm_pool::{GraphqlRequestPayload, ProjectSummaryRequest, VmPool, VmPoolConfig, VmPoolError};
+use vm_pool::{GraphqlRawRequest, ProjectSummaryRequest, VmPool, VmPoolConfig, VmPoolError};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -128,23 +127,15 @@ async fn get_project_summary(
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GraphqlHttpBody {
-    query: String,
-    operation_name: Option<String>,
-    variables: Option<JsonMap<String, JsonValue>>,
-}
-
-/// Real `graphql-js` + `@expo/entity` (privacy policies + DataLoader batching + read-through
-/// cache) running inside `ibex-vm`, backed by Rust SQLite (`rusqlite`) + `.ibx.ts` C11 kernels.
+/// Real `graphql-js` + `@expo/entity` running on warm multiplexed `ibex-vm` workers.
 ///
-/// Pass `x-capra-user-id: <uuid>` to execute as an authenticated `UserViewerContext`;
-/// omit it to execute as `AnonymousViewerContext`.
+/// Passes raw JSON directly into `ibex3`'s SIMD Rust-native `JSON.parse`/`JSON.stringify`
+/// (zero `serde_json::Value` double-marshaling), caches parsed/validated GraphQL documents
+/// in a bounded LRU, and multiplexes concurrent slow-I/O requests per worker thread.
 async fn post_graphql(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(body): Json<GraphqlHttpBody>,
+    raw_body: String,
 ) -> Response {
     let viewer_user_id = headers
         .get("x-capra-user-id")
@@ -153,17 +144,20 @@ async fn post_graphql(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let req = GraphqlRequestPayload {
-        query: body.query,
-        operation_name: body.operation_name,
-        variables: body.variables,
+    let req = GraphqlRawRequest {
+        raw_body,
         viewer_user_id,
         base_url: "https://u.expo.dev".into(),
     };
 
-    match state.vm_pool.graphql(req).await {
+    match state.vm_pool.graphql_raw(req).await {
         Ok(exec) => {
-            let mut resp = (StatusCode::OK, Json(exec.response)).into_response();
+            let mut resp = (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, HeaderValue::from_static("application/json"))],
+                exec.response,
+            )
+                .into_response();
             attach_vm_headers(resp.headers_mut(), "ibex-vm-graphql-entity", &exec.metrics);
             resp
         }
@@ -177,8 +171,8 @@ fn attach_vm_headers(
     metrics: &vm_pool::ExecutionMetrics,
 ) {
     headers.insert("x-capra-tier", HeaderValue::from_static(tier));
-    if let Ok(v) = HeaderValue::from_str(&metrics.reset_us.to_string()) {
-        headers.insert("x-capra-vm-reset-us", v);
+    if let Ok(v) = HeaderValue::from_str(&metrics.exec_us.to_string()) {
+        headers.insert("x-capra-vm-exec-us", v);
     }
     if let Ok(v) = HeaderValue::from_str(&metrics.fuel_spent.to_string()) {
         headers.insert("x-capra-vm-fuel", v);

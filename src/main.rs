@@ -9,7 +9,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "127.0.0.1:3000".to_owned())
         .parse()?;
 
-    let db = match std::env::var("CAPRA_DB_PATH") {
+    let mut db = match std::env::var("CAPRA_DB_PATH") {
         Ok(path) if !path.trim().is_empty() && path != ":memory:" => {
             println!("capra sqlite db: {path}");
             SqliteDb::open_or_seed(&path)?
@@ -19,13 +19,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             SqliteDb::in_memory_seeded()?
         }
     };
+    if let Ok(ms_str) = std::env::var("CAPRA_DB_DELAY_MS")
+        && let Ok(ms) = ms_str.trim().parse::<u64>()
+        && ms > 0
+    {
+        println!("capra simulated sql delay: {ms}ms");
+        db = db.with_simulated_delay(std::time::Duration::from_millis(ms));
+    }
+    if std::env::var("CAPRA_DISABLE_CACHE").ok().as_deref() == Some("1") {
+        println!("capra entity cache: disabled");
+        db = db.with_cache_enabled(false);
+    }
 
-    let state = AppState::with_db(db, VmPoolConfig::default(), tokio::runtime::Handle::current())?;
+    let mut pool_cfg = VmPoolConfig::default();
+    if let Ok(w_str) = std::env::var("CAPRA_WORKERS")
+        && let Ok(w) = w_str.trim().parse::<usize>()
+        && w >= 1
+    {
+        pool_cfg.worker_count = w;
+    }
+
+    let worker_count = pool_cfg.worker_count;
+    let state = AppState::with_db(db, pool_cfg, tokio::runtime::Handle::current())?;
     let template_kib = state.vm_pool.template_bytes() / 1024;
     let app = build_router(state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    println!("capra listening on http://{addr} (RealmTemplate: {template_kib} KiB)");
+    println!(
+        "capra listening on http://{addr} (workers: {worker_count}, RealmTemplate: {template_kib} KiB)"
+    );
     println!("  GET  /healthz");
     println!("  POST /v1/rollout/evaluate             (direct .ibx.ts C11 kernel, zero VM)");
     println!("  GET  /v1/projects/{{slug}}/summary      (Tokio -> ibex-vm async .ts + SQLite)");

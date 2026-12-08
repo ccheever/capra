@@ -1,11 +1,13 @@
 // Entry module bundled with `handlers/bundle.mjs` and compiled ahead-of-time to `.ibc`
-// for Capra's pooled `ibex-vm` workers.
+// for Capra's warm multiplexed `ibex-vm` workers.
 //
 // Exports:
-//   - `handleProjectSummary`: REST endpoint over async SQLite + `.ibx.ts` rollout kernel
-//   - `handleGraphql`: Full `graphql-js` + `@expo/entity` (privacy + DataLoader) endpoint
+//   - `dispatchProjectSummary`: REST endpoint over async SQLite + `.ibx.ts` rollout kernel
+//   - `dispatchGraphqlRaw`: Full `graphql-js` + `@expo/entity` endpoint with bounded
+//     parsed-document caching (FIFO eviction, zero map mutation on hot hits) and
+//     zero-`serde_json` JSON.parse/JSON.stringify passthrough
 
-import { graphql } from "graphql";
+import { execute, parse, validate, type DocumentNode, type GraphQLError } from "graphql";
 import {
   createCompanionProvider,
   type CapraHostCapabilities,
@@ -36,15 +38,10 @@ export interface UpdateRecord {
   message: string;
 }
 
-export interface SummaryCapabilities {
+export interface WorkerHostCapabilities extends CapraHostCapabilities {
   dbGetProject(slug: string): Promise<ProjectRecord | null>;
   dbListUpdates(slug: string): Promise<UpdateRecord[]>;
-  evaluateRollout(
-    deviceId: string,
-    runtimeVersion: string,
-    targetRuntime: string,
-    rolloutPct: number,
-  ): RolloutEvaluation;
+  settle(reqId: number, ok: boolean, payload: unknown): void;
 }
 
 export interface EvaluatedUpdate {
@@ -68,7 +65,7 @@ export interface ProjectSummaryResponse {
 
 export async function handleProjectSummary(
   req: ProjectSummaryRequest,
-  ctx: SummaryCapabilities,
+  ctx: WorkerHostCapabilities,
 ): Promise<ProjectSummaryResponse> {
   const [project, updates] = await Promise.all([
     ctx.dbGetProject(req.slug),
@@ -90,7 +87,7 @@ export async function handleProjectSummary(
 
   for (let i = 0; i < updates.length; i++) {
     const u = updates[i];
-    const evalRes = ctx.evaluateRollout(
+    const evalRes: RolloutEvaluation = ctx.evaluateRollout(
       req.deviceId,
       req.runtimeVersion,
       u.runtimeVersion,
@@ -126,48 +123,123 @@ export async function handleProjectSummary(
   };
 }
 
-export interface GraphqlRequestPayload {
-  query: string;
-  operationName?: string | null;
-  variables?: Record<string, unknown> | null;
-  viewerUserId?: string | null;
-  baseUrl: string;
+export function dispatchProjectSummary(
+  reqId: number,
+  req: ProjectSummaryRequest,
+  host: WorkerHostCapabilities,
+): void {
+  handleProjectSummary(req, host).then(
+    (res) => host.settle(reqId, true, res),
+    (err) => host.settle(reqId, false, err instanceof Error ? err.message : String(err)),
+  );
 }
 
-export interface GraphqlResponsePayload {
-  data: unknown;
-  errors?: { message: string; path?: readonly (string | number)[] }[];
+interface CachedParsedQuery {
+  document?: DocumentNode;
+  errors?: readonly GraphQLError[];
 }
 
-export async function handleGraphql(
-  req: GraphqlRequestPayload,
-  host: CapraHostCapabilities,
-): Promise<GraphqlResponsePayload> {
+const MAX_PARSED_DOCS = 256;
+const parsedDocCache = new Map<string, CachedParsedQuery>();
+
+function getOrParseAndValidate(query: string): CachedParsedQuery {
+  const hit = parsedDocCache.get(query);
+  if (hit !== undefined) {
+    return hit;
+  }
+
+  let entry: CachedParsedQuery;
+  try {
+    const document = parse(query);
+    const validationErrors = validate(capraSchema, document);
+    entry =
+      validationErrors.length > 0
+        ? { errors: validationErrors }
+        : { document };
+  } catch (err) {
+    entry = { errors: [err as GraphQLError] };
+  }
+
+  if (parsedDocCache.size >= MAX_PARSED_DOCS) {
+    const oldest = parsedDocCache.keys().next().value;
+    if (oldest !== undefined) {
+      parsedDocCache.delete(oldest);
+    }
+  }
+  parsedDocCache.set(query, entry);
+  return entry;
+}
+
+function formatErrors(
+  errors: readonly GraphQLError[],
+): { message: string; path?: readonly (string | number)[] }[] {
+  return errors.map((e) => ({
+    message: e.message,
+    ...(e.path ? { path: e.path } : {}),
+  }));
+}
+
+async function handleGraphqlRaw(
+  rawBody: string,
+  viewerUserId: string | null,
+  baseUrl: string,
+  host: WorkerHostCapabilities,
+): Promise<string> {
+  const parsedBody = JSON.parse(rawBody) as {
+    query?: string;
+    operationName?: string | null;
+    variables?: Record<string, unknown> | null;
+  };
+  if (!parsedBody || typeof parsedBody.query !== "string") {
+    return JSON.stringify({
+      data: null,
+      errors: [{ message: "Request body must contain a string `query` field" }],
+    });
+  }
+
+  const cached = getOrParseAndValidate(parsedBody.query);
+  if (cached.errors && cached.errors.length > 0) {
+    return JSON.stringify({
+      data: null,
+      errors: formatErrors(cached.errors),
+    });
+  }
+
   const companionProvider = createCompanionProvider(host);
-  const viewerContext = req.viewerUserId
-    ? new UserViewerContext(companionProvider, req.viewerUserId)
+  const viewerContext = viewerUserId
+    ? new UserViewerContext(companionProvider, viewerUserId)
     : new AnonymousViewerContext(companionProvider);
 
-  const result = await graphql({
+  const result = await execute({
     schema: capraSchema,
-    source: req.query,
-    variableValues: req.variables ?? undefined,
-    operationName: req.operationName ?? undefined,
+    document: cached.document!,
+    variableValues: parsedBody.variables ?? undefined,
+    operationName: parsedBody.operationName ?? undefined,
     contextValue: {
       viewerContext,
       host,
-      baseUrl: req.baseUrl,
+      baseUrl,
     },
   });
 
-  const out: GraphqlResponsePayload = {
-    data: result.data ?? null,
-  };
   if (result.errors && result.errors.length > 0) {
-    out.errors = result.errors.map((e) => ({
-      message: e.message,
-      ...(e.path ? { path: e.path } : {}),
-    }));
+    return JSON.stringify({
+      data: result.data ?? null,
+      errors: formatErrors(result.errors),
+    });
   }
-  return out;
+  return JSON.stringify({ data: result.data ?? null });
+}
+
+export function dispatchGraphqlRaw(
+  reqId: number,
+  rawBody: string,
+  viewerUserId: string | null,
+  baseUrl: string,
+  host: WorkerHostCapabilities,
+): void {
+  handleGraphqlRaw(rawBody, viewerUserId, baseUrl, host).then(
+    (jsonStr) => host.settle(reqId, true, jsonStr),
+    (err) => host.settle(reqId, false, err instanceof Error ? err.message : String(err)),
+  );
 }

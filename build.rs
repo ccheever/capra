@@ -93,8 +93,138 @@ fn compile_ts_handler_bundle(stem: &str, entry: &str, out_dir: &Path) {
     )
     .unwrap_or_else(|e| panic!("failed to compile bundled {entry} to .ibc: {e:?}"));
 
-    std::fs::write(out_dir.join(format!("{stem}.ibc")), ibc)
+    std::fs::write(out_dir.join(format!("{stem}.ibc")), &ibc)
         .expect("write compiled handler .ibc");
+
+    #[cfg(feature = "aot")]
+    compile_selective_aot(stem, entry, &ibc, out_dir);
+}
+
+#[cfg(feature = "aot")]
+fn is_hot_graphql_entity_fn(name: &str) -> bool {
+    // Skip cold SDL parser, lexer, schema validator, printer, introspection, and AST visitor paths
+    // (parsed & validated GraphQL documents are cached in `handlers/api.ts`).
+    let cold_prefixes = [
+        "parse",
+        "lex",
+        "read",
+        "print",
+        "visit",
+        "validate",
+        "buildAST",
+        "buildClient",
+        "introspect",
+        "extendSchema",
+        "findDeprecated",
+        "separateOperations",
+        "didYouMean",
+        "inspect",
+        "suggestionList",
+        "__toESM",
+        "__commonJS",
+        "__export",
+        "__copyProps",
+        "__reExport",
+        "<script>",
+        "<ibex-module-graph>",
+    ];
+    if cold_prefixes.iter().any(|p| name.starts_with(p)) || name.ends_with("Rule") {
+        return false;
+    }
+
+    // Include hot GraphQL execution, DataLoader, @expo/entity, and Capra resolver/handler paths.
+    let hot_fragments = [
+        "execute",
+        "Execute",
+        "complete",
+        "Complete",
+        "collect",
+        "Collect",
+        "resolve",
+        "Resolve",
+        "coerce",
+        "Coerce",
+        "getField",
+        "getVariable",
+        "getArgument",
+        "getOperation",
+        "buildExecution",
+        "dispatch",
+        "handle",
+        "load",
+        "Load",
+        "batch",
+        "Batch",
+        "enqueue",
+        "cache",
+        "Cache",
+        "authorize",
+        "Authorize",
+        "privacy",
+        "Privacy",
+        "Entity",
+        "Viewer",
+        "Project",
+        "Update",
+        "Capra",
+        "createCompanion",
+        "computeIfAbsent",
+        "transform",
+        "Transform",
+        "fetch",
+        "Fetch",
+        "formatError",
+        "isPromise",
+        "promiseReduce",
+        "promiseForObject",
+        "mapAsync",
+    ];
+    hot_fragments.iter().any(|frag| name.contains(frag))
+}
+
+#[cfg(feature = "aot")]
+fn compile_selective_aot(stem: &str, entry: &str, ibc: &[u8], out_dir: &Path) {
+    let report = ibex_aot::analyze_module_report(ibc)
+        .unwrap_or_else(|e| panic!("failed to analyze {entry} for AOT: {e}"));
+    let auto_manifest = ibex_aot::auto_select_manifest(ibc)
+        .unwrap_or_else(|e| panic!("failed to auto-select AOT functions for {entry}: {e}"));
+
+    let mut mask = vec![false; report.num_functions as usize];
+    for f in &report.functions {
+        if !f.aot_compiled {
+            continue;
+        }
+        let id = f.fn_id as usize;
+        let auto_selected = auto_manifest.total_weight_for_name(&f.name) > 0
+            || auto_manifest.weights.contains_key(&format!("fn#{id}"));
+        if auto_selected || is_hot_graphql_entity_fn(&f.name) {
+            mask[id] = true;
+        }
+    }
+
+    let c_src = ibex_aot::emit_c_module_with_options(
+        ibc,
+        &ibex_aot::EmitOptions {
+            emit_main: false,
+            embed_abi_header: true,
+            symbol_prefix: format!("capra_{stem}_aot"),
+            compile_mask: Some(mask),
+            ..Default::default()
+        },
+    )
+    .unwrap_or_else(|e| panic!("failed to emit selective AOT C for {entry}: {e}"));
+
+    let c_path = out_dir.join(format!("{stem}_aot.c"));
+    std::fs::write(&c_path, &c_src).expect("write AOT C source");
+    cc::Build::new()
+        .file(&c_path)
+        .debug(false)
+        .opt_level(2)
+        .flag("-std=gnu11")
+        .flag("-ffp-contract=off")
+        .flag("-fno-math-errno")
+        .flag("-w")
+        .compile(&format!("capra_{stem}_aot"));
 }
 
 fn main() {

@@ -2,3 +2,6 @@
 .DS_Store
 .llp/adopt-run.md
 node_modules/
+bench/rust-pure/target/
+bench/tmp/
+bench/api_bundle.mjs

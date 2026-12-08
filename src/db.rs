@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 pub const ALICE_USER_ID: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 pub const BOB_USER_ID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
@@ -76,8 +77,10 @@ pub enum CacheEntry {
 pub struct SqliteDb {
     conn: Arc<Mutex<Connection>>,
     cache: Arc<RwLock<HashMap<String, Option<JsonValue>>>>,
+    cache_enabled: bool,
     select_count: Arc<AtomicU64>,
     cache_hits: Arc<AtomicU64>,
+    simulated_delay: Duration,
 }
 
 impl SqliteDb {
@@ -102,9 +105,27 @@ impl SqliteDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             cache: Arc::new(RwLock::new(HashMap::new())),
+            cache_enabled: true,
             select_count: Arc::new(AtomicU64::new(0)),
             cache_hits: Arc::new(AtomicU64::new(0)),
+            simulated_delay: Duration::ZERO,
         })
+    }
+
+    /// Return a handle sharing the same SQLite connection & cache with an artificial async
+    /// delay on every SQLite query (for testing & benchmarking async multiplexing under
+    /// realistic network/Postgres latency).
+    pub fn with_simulated_delay(&self, delay: Duration) -> Self {
+        let mut copy = self.clone();
+        copy.simulated_delay = delay;
+        copy
+    }
+
+    /// Return a handle with read-through entity caching enabled or disabled (for cold-DB benchmarks).
+    pub fn with_cache_enabled(&self, enabled: bool) -> Self {
+        let mut copy = self.clone();
+        copy.cache_enabled = enabled;
+        copy
     }
 
     pub fn select_count(&self) -> u64 {
@@ -132,7 +153,7 @@ impl SqliteDb {
             let conn = db.conn.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
             db.select_count.fetch_add(1, Ordering::Relaxed);
             let mut stmt = conn
-                .prepare("SELECT id, slug, name, plan FROM projects WHERE slug = ?1")
+                .prepare_cached("SELECT id, slug, name, plan FROM projects WHERE slug = ?1")
                 .map_err(|e| e.to_string())?;
             let mut rows = stmt.query([slug]).map_err(|e| e.to_string())?;
             if let Some(row) = rows.next().map_err(|e| e.to_string())? {
@@ -157,7 +178,7 @@ impl SqliteDb {
             let conn = db.conn.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
             db.select_count.fetch_add(1, Ordering::Relaxed);
             let mut stmt = conn
-                .prepare(
+                .prepare_cached(
                     "SELECT u.id, u.channel, u.runtime_version, u.rollout_pct, u.message \
                      FROM updates u JOIN projects p ON u.project_id = p.id \
                      WHERE p.slug = ?1 ORDER BY u.rowid ASC",
@@ -193,6 +214,9 @@ impl SqliteDb {
     ) -> Result<Vec<JsonMap<String, JsonValue>>, String> {
         if tuples.is_empty() {
             return Ok(Vec::new());
+        }
+        if !self.simulated_delay.is_zero() {
+            tokio::time::sleep(self.simulated_delay).await;
         }
         let db = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -238,7 +262,7 @@ impl SqliteDb {
             );
             let conn = db.conn.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
             db.select_count.fetch_add(1, Ordering::Relaxed);
-            let mut stmt = conn.prepare(&sql).map_err(|e| format!("sqlite prepare: {e}"))?;
+            let mut stmt = conn.prepare_cached(&sql).map_err(|e| format!("sqlite prepare: {e}"))?;
             let mut rows = stmt
                 .query(params_from_iter(params.iter()))
                 .map_err(|e| format!("sqlite query: {e}"))?;
@@ -282,7 +306,10 @@ impl SqliteDb {
                 cols.join(", ")
             );
             let conn = db.conn.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
-            conn.execute(&sql, params_from_iter(params.iter()))
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| format!("sqlite insert prepare into {table}: {e}"))?;
+            stmt.execute(params_from_iter(params.iter()))
                 .map_err(|e| format!("sqlite insert into {table}: {e}"))?;
             Ok(vec![row])
         })
@@ -317,8 +344,11 @@ impl SqliteDb {
                 sets.join(", ")
             );
             let conn = db.conn.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
-            let changed = conn
-                .execute(&sql, params_from_iter(params.iter()))
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| format!("sqlite update prepare {table}: {e}"))?;
+            let changed = stmt
+                .execute(params_from_iter(params.iter()))
                 .map_err(|e| format!("sqlite update {table}: {e}"))?;
             Ok(changed)
         })
@@ -338,8 +368,11 @@ impl SqliteDb {
             let valid_id_col = validate_column(&table, &id_col)?;
             let sql = format!("DELETE FROM {table} WHERE {valid_id_col} = ?1");
             let conn = db.conn.lock().map_err(|_| "sqlite lock poisoned".to_owned())?;
-            let deleted = conn
-                .execute(&sql, [json_to_sql(&id_val)])
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| format!("sqlite delete prepare {table}: {e}"))?;
+            let deleted = stmt
+                .execute([json_to_sql(&id_val)])
                 .map_err(|e| format!("sqlite delete {table}: {e}"))?;
             Ok(deleted)
         })
@@ -349,6 +382,9 @@ impl SqliteDb {
 
     /// Shared read-through entity cache (standing in for Redis) — supports positive + negative caching.
     pub fn cache_load_many(&self, keys: &[String]) -> Vec<CacheEntry> {
+        if !self.cache_enabled {
+            return vec![CacheEntry::Miss; keys.len()];
+        }
         let guard = match self.cache.read() {
             Ok(g) => g,
             Err(_) => return vec![CacheEntry::Miss; keys.len()],
@@ -366,6 +402,9 @@ impl SqliteDb {
     }
 
     pub fn cache_set_many(&self, entries: Vec<(String, Option<JsonValue>)>) {
+        if !self.cache_enabled {
+            return;
+        }
         if let Ok(mut guard) = self.cache.write() {
             for (k, v) in entries {
                 guard.insert(k, v);
@@ -374,6 +413,9 @@ impl SqliteDb {
     }
 
     pub fn cache_invalidate_many(&self, keys: &[String]) {
+        if !self.cache_enabled {
+            return;
+        }
         if let Ok(mut guard) = self.cache.write() {
             for k in keys {
                 guard.remove(k);

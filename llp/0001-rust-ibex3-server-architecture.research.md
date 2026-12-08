@@ -89,13 +89,16 @@ Every primitive required for a safe, fast server worker pool already exists on `
 
 Pinning `ibex-ts` and `ibex-compile` (Oxc) strictly in `[build-dependencies]` and linking only `ibex-vm`, `ibex-value`, `ibex-seam`, and `ibex-web-core` in `[dependencies]` produces a **`3.7 MiB`** stripped release server binary (`target/release/capra`, macOS arm64, fat LTO) containing Axum, Hyper, Tokio, `serde_json`, the full ES2024 VM, Web Core, the certified C11 rollout kernel, and the compiled `.ibc` handler `[observed: cargo build --release]`.
 
-### Finding 5: Concurrency under slow I/O is the primary `VmPool` scaling constraint
+### Finding 5: Warm multiplexed `VmPool` removes the slow-I/O concurrency ceiling
 
-In the current prototype (`src/vm_pool.rs`), each worker thread leases its `Vm` for the full wall-clock duration of one HTTP request (including `done_rx.recv_timeout(...)` while waiting for Tokio DB/network tasks).
+Capra's initial prototype leased one `Vm` per in-flight HTTP request and ran `reset_from_template` (`273 µs`) on every GraphQL request — which capped slow-I/O concurrency to `worker_count` and re-parsed every GraphQL query from scratch.
 
-- **Why this works well initially:** Cleanest possible per-request isolation (`12 µs` `RealmTemplate` reset, zero cross-request heap sharing), trivial reasoning, and zero risk of one request starving another's heap cap.
-- **Where it hits a ceiling:** If `worker_count = 4` and Postgres queries average `30 ms`, throughput caps around `~133 req/s` per instance unless `worker_count` scales with concurrent slow-I/O requests (at ~3–4 MiB RSS per parked `Vm`, 64–128 workers ≈ 250–500 MiB — viable for moderate traffic, wasteful at thousands of concurrent slow connections).
-- **Clear upgrade path:** Move `src/vm_pool.rs` to **multiplexed async isolates** (1–2 `Vm`s per CPU core, each driving many concurrent in-flight request `Promise`s through one Tokio-bridged event loop while sharing a locked-down app realm) — OR split *short isolated turns* (pooled `RealmTemplate` workers) from *long-I/O multiplexed isolates*. Neither `kernels/*.ibx.ts` nor `handlers/*.ts` signatures need to change when `VmPool` evolves.
+Evolving `src/vm_pool.rs` and `handlers/api.ts` to **warm multiplexed `Vm` workers** eliminated all four structural bottlenecks `[observed: src/vm_pool.rs, handlers/api.ts, tests/integration.rs]`:
+
+1. **Unified `WorkerMsg::{NewJob, HostDone}` event loop per worker:** Each OS worker thread multiplexes dozens of concurrent slow-I/O requests simultaneously (verified by `graphql_multiplexes_slow_io_on_single_vm_worker`: 16 concurrent 25 ms I/O GraphQL requests on 1 worker complete in `< 250 ms` vs. `≥ 400 ms` serialized).
+2. **Zero-reset warm path + sub-ms fault recovery:** `RealmTemplate` (`270 KiB`) initializes each worker once (`0 µs` hot-path reset) and is retained for instant fault/OOM recovery. Static worker `host` capabilities keep `CapTable` O(1) while every request creates a fresh `ViewerContext` and per-request `EntityCompanionProvider` / `DataLoader`s.
+3. **Bounded parsed+validated GraphQL document cache** (`MAX_PARSED_DOCS = 256`, FIFO eviction, zero `Map` mutation on hot hits) and **zero-`serde_json` raw JSON passthrough** directly into `ibex3`'s SIMD Rust-native `JSON.parse`/`JSON.stringify`.
+4. **Proactive `BoundCallback` compaction in `expo/ibex3` (`2eec846c`):** Sustained benchmarking uncovered a real `ibex-vm` GC bug where short-lived `Promise` resolvers accumulated in `bound_callbacks` between major GCs (causing O(N²) minor-GC scans and false OOMs). Fixing proactive callback compaction + post-major-GC `aux_bytes` release in `expo/ibex3` dropped 8-worker RSS `6.7×` (`1,075 MiB → 159.8 MiB`) and eliminated all errors across every benchmark workload.
 
 ### Finding 6: The `node:*` ecosystem gap is structural and shapes the host API boundary
 
@@ -105,15 +108,37 @@ Rather than fighting this with a partial Node shim, capra treats it as an archit
 - **Rust owns stateful infrastructure clients** (Postgres `sqlx`, Redis, S3/GCS, queues, OTel, JWT/auth, GraphQL parser/executor/DataLoader) and exposes narrow, typed, capability-gated host APIs on `ctx`.
 - **TypeScript code uses Web standards** (`URL`, `Request`/`Response`, `Headers`, `TextEncoder`/`TextDecoder`, `ReadableStream`, `SubtleCrypto`, host-mediated `fetch`) via `ibex-web-core` (`ibex3/llp/0010`), which modern fetch-based SDKs and pure-TS libraries already target.
 
+### Finding 7: Measured apples-to-apples server benchmarks (Capra vs. Bun, Node, and Pure Rust)
+
+All seven server configurations were benchmarked head-to-head via `bench/run.mjs` (Apple M5 10-core macOS arm64, Bun `1.4.2`, Node `v24.21.0`, Rust `1.99.1`, native Tokio HTTP/1.1 keep-alive `loadgen`) serving the identical SQLite schema, seed data, `POST /v1/rollout/evaluate`, and `POST /graphql` (`projectsBySlugs` + nested `updates` + `manifestUrl` + `rolloutDecision` + privacy checks + `DataLoader` batching), with verified bit-exact JSON parity and **0 errors** across all 28 cells `[observed: bench/run.mjs, bench/tmp/results.json, 2026-12-07]`:
+
+| Server | Size (MiB) | Cold Start | Rollout RPS (`c=64`) | GQL Warm RPS (`c=32`) | GQL Cold RPS (`c=32`) | GQL 10ms DB RPS (`c=64`) | Peak RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Capra (interp, 1w)** | **6.1** (bin) | **39.8 ms** | **185,854** (`0.67 ms p99`) | 1,711 (`20.5 ms p99`) | 1,481 (`34.0 ms p99`) | 1,131 (`72.3 ms p99`) | **56.0** |
+| **Capra (AOT, 1w)** | 12.0 (bin) | 40.0 ms | 184,112 (`0.69 ms p99`) | 1,429 (`28.0 ms p99`) | 1,307 (`32.8 ms p99`) | 1,041 (`88.0 ms p99`) | 58.4 |
+| **Capra (interp, 8w)** | **6.1** (bin) | **34.6 ms** | **184,901** (`0.68 ms p99`) | **7,763** (`11.9 ms p99`) | **6,301** (`16.5 ms p99`) | **1,790** (`44.2 ms p99`) | **159.8** (`98.0` on 10ms) |
+| **Capra (AOT, 8w)** | 12.0 (bin) | 39.7 ms | 184,507 (`0.68 ms p99`) | 6,467 (`20.0 ms p99`) | 5,640 (`14.6 ms p99`) | 1,762 (`55.7 ms p99`) | 149.1 |
+| **Bun 1.4 (1 proc)** | 59.0 (rt) | 52.1 ms | 169,294 (`0.97 ms p99`) | 14,383 (`4.45 ms p99`) | 11,893 (`5.33 ms p99`) | 1,917 (`42.1 ms p99`) | 106.4 |
+| **Node 24 (1 proc)** | 116.5 (rt) | 88.3 ms | 114,970 (`1.10 ms p99`) | 10,661 (`7.13 ms p99`) | 9,491 (`8.19 ms p99`) | 1,847 (`39.5 ms p99`) | 248.2 |
+| **Pure Rust (`async-graphql`)** | 3.9 (bin) | 12.7 ms | 185,175 (`0.66 ms p99`) | 58,871 (`1.27 ms p99`) | 21,707 (`3.83 ms p99`) | 1,270* (`150 ms p99`) | 16.0 |
+
+*\*Note: On `10 ms` DB delay with entity cache disabled, `bench/rust-pure` performed 4 sequential DataLoader batch stages (separate `SlugLoader` vs `ProjectIdLoader` without shared cold-cache priming) vs `@expo/entity`'s 3 batched round-trips.*
+
+**Key empirical takeaways:**
+1. **Tier 2 `.ibx.ts` C11 matches Pure Rust:** `185,854 RPS` (`0.33 ms p50`, `0.67 ms p99`, `19.5 MiB RSS`) — identical to Pure Rust (`185,175 RPS`), ahead of Bun (`169k`), and `1.62×` faster than Node 24 (`115k`).
+2. **On realistic I/O-bound GraphQL (`10 ms` DB delay), Capra (`8w`) matches Node & Bun:** `1,790 RPS` (`93%` of Bun's `1,917`, `97%` of Node's `1,847`) with **`98 MiB` RSS** (vs `248 MiB` Node), **`34.6 ms` cold start** (vs `88.3 ms` Node), and a **`6.1 MiB` single binary**.
+3. **On CPU-bound zero-I/O GraphQL, the JIT & native gaps are clear:** Per single JS thread, V8 (`10.7k`) and JSC (`14.4k`) run `6.2×–8.4×` faster than interpreted `ibex-vm` (`1.7k`), and Pure Rust `async-graphql` reaches `58.9k RPS` (`0.51 ms p50`, `16 MiB RSS`). Built-in multi-core scaling (`8w`) brings Capra to `7,763 RPS` (`73%` of Node) with zero external process manager.
+4. **Default `.ibc` beats selective `ibex-aot` (`--features aot`) on polymorphic `graphql-js` + `@expo/entity`:** Compiling 424 shallow async/OO functions doubled binary size (`6.1 → 12.0 MiB`) and lowered GraphQL throughput by `10–17%` due to L1 I-cache pressure across slow-path transitions. Keep `ibex-aot` off by default for OO GraphQL handlers and reserve native C11 codegen for `.ibx.ts` kernels and tight numeric/parser loops.
+
 ## 5. Confidence & Reversibility
 
 | Conclusion | Confidence | What Would Change It |
 |---|---|---|
 | Rust owns `main()`, sockets, TLS, DB/Redis pools, and async reactor | **High (95%)** | Would only reverse if `expo/ibex3` abandoned its embeddable-VM scope and built a full JIT + multithreaded server runtime. |
-| `.ibx.ts` stays a pure/synchronous C11 kernel tier (never the async server) | **High (95%)** | Structural invariant of `crates/ibex-ts` (`ibex3/llp/0020.009`). |
+| `.ibx.ts` stays a pure/synchronous C11 kernel tier (unless stackless `poll()` async + request arena is later added) | **High (90%)** | Structural invariant of `crates/ibex-ts` v0.11 (`ibex3/llp/0020.009`); stackless C11 `Future`s would expand Tier 2 to first-party async routes without altering Tier 3 for npm libraries. |
 | Build-time compiler separation (`0 B` Oxc in prod) | **High (95%)** | Only dev-mode hot-reload needs a separate opt-in watcher binary/feature; prod stays compiler-free. |
-| Embedding `ibex-vm` for async `.ts` handlers vs. pure Rust + `.ibx.ts` (Option D vs. C) | **Medium-High (80%)** | If an Expo backend team prefers writing resolvers directly in Rust and only wants `.ibx.ts` for client-shared verified kernels, Option C drops `src/vm_pool.rs` cleanly with zero impact on Tiers 1–2. |
-| Per-request `Vm` lease vs. multiplexed isolates in `VmPool` | **Medium (70%)** | Benchmark under realistic 20–50 ms simulated Postgres/Redis latency at target QPS before locking the production pool model. |
+| Warm multiplexed `VmPool` (`.ibc`, default) for I/O-bound `graphql-js` + `@expo/entity` | **High (90%)** | Verified within 3–7% of Bun/Node on 10 ms DB-bound GraphQL with 0 errors and 98 MiB RSS; only CPU-bound warm GraphQL (>10k RPS/node) would motivate moving GraphQL execution to Rust `async-graphql`. |
+| Default `.ibc` over `--features aot` for OO GraphQL frameworks | **High (90%)** | Measured 10–17% faster and half the binary size (`6.1` vs `12.0 MiB`); would reverse only if `ibex-aot` adds async-function & inline-cache lowering for polymorphic JS classes. |
 
 ## 6. Recommended Next RFCs
 
